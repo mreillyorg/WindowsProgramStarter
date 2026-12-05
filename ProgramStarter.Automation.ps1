@@ -98,7 +98,7 @@ function Confirm-MailboxRequest($request,[string]$expectedId,[datetime]$now) {
     $when = [datetime]::new($ticks,[DateTimeKind]::Utc)
     $age = ($now.ToUniversalTime()-$when).TotalSeconds
     if ($age -gt 20 -or $age -lt -5) { throw 'Command request expired.' }
-    if ($request.action -notin @('open','hidden','run') -or $request.scope -notin @('all','group','profile-id','profile-name')) { throw 'Unsupported command request.' }
+    if ($request.action -notin @('open','hidden','run','restart-exit') -or $request.scope -notin @('all','group','profile-id','profile-name')) { throw 'Unsupported command request.' }
     if ($request.action -ne 'run' -and ($request.scope -ne 'all' -or $request.target)) { throw 'Unexpected request scope.' }
     if ($request.scope -ne 'all' -and (-not $request.target -or ([string]$request.target).Length -gt 1000)) { throw 'Invalid command target.' }
     return [pscustomobject]@{ action=[string]$request.action; scope=[string]$request.scope; target=[string]$request.target }

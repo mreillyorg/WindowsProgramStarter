@@ -68,7 +68,7 @@ function Get-ProgramStatus($program, $snapshot) {
     return 'Not running'
 }
 function Convert-Config($raw) {
-    if ($null -eq $raw -or $raw.version -notin @(1,2,3) -or -not $raw.PSObject.Properties['programs']) {
+    if ($null -eq $raw -or $raw.version -notin @(1,2,3,4) -or -not $raw.PSObject.Properties['programs']) {
         throw 'Unsupported or invalid configuration version.'
     }
     $programs = @()
@@ -85,7 +85,8 @@ function Convert-Config($raw) {
             process = (Normalize-ProcessName ([string]$p.process))
             starter = [string]$p.starter; arguments = [string]$p.arguments
             workingDirectory = [string]$p.workingDirectory
-            launchPolicy = if ($raw.version -eq 3) { Convert-LaunchPolicy $p.launchPolicy } else { New-LaunchPolicy }
+            launchPolicy = if ($raw.version -ge 3) { Convert-LaunchPolicy $p.launchPolicy } else { New-LaunchPolicy }
+            lifecyclePolicy = if ($raw.version -eq 4) { Convert-LifecyclePolicy $p.lifecyclePolicy } else { New-LifecyclePolicy }
             processPath = if ($raw.version -ge 2) { [string]$p.processPath } else { '' }
         }
     }
@@ -129,11 +130,11 @@ function Convert-Config($raw) {
         if ($null -eq $raw.settings -or $raw.settings.trayMode -isnot [bool]) { throw 'Invalid tray setting.' }
         $tray = $raw.settings.trayMode
     }
-    return [pscustomobject]@{ version = 3; programs = $programs; groups = $groups; profiles = $profiles; settings = [pscustomobject]@{ trayMode = $tray } }
+    return [pscustomobject]@{ version = 4; programs = $programs; groups = $groups; profiles = $profiles; settings = [pscustomobject]@{ trayMode = $tray } }
 }
 function New-Config($programs,$groups,$profiles,[bool]$tray) {
     return [pscustomobject]@{
-        version = 3
+        version = 4
         programs = @($programs | Where-Object { $null -ne $_ })
         groups = @($groups | Where-Object { $null -ne $_ })
         profiles = @($profiles | Where-Object { $null -ne $_ })
@@ -163,7 +164,7 @@ function Load-Config {
     }
     $raw = Get-Content -LiteralPath $script:ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
     $config = Convert-Config $raw
-    if ($raw.version -lt 3) {
+    if ($raw.version -lt 4) {
         # Never overwrite an original migration backup.
         $backup = $script:ConfigPath + ('.v' + $raw.version + '.bak')
         if (-not [IO.File]::Exists($backup)) { [IO.File]::Copy($script:ConfigPath, $backup, $false) }

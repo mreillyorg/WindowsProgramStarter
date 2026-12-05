@@ -1,6 +1,6 @@
 ﻿#requires -Version 5.1
 <#
-Program Starter v2.3 - Windows PowerShell 5.1 / Windows 11
+Program Starter v2.4 - Windows PowerShell 5.1 / Windows 11
 Run with Windows PowerShell in STA mode. No administrator rights required.
 #>
 [CmdletBinding()]
@@ -11,7 +11,8 @@ param(
     [switch]$RunMissing,
     [switch]$StartHidden,
     [switch]$CheckOnly,
-    [switch]$AsJson
+    [switch]$AsJson,
+    [switch]$RestartIfRunning
 )
 
 $ErrorActionPreference = 'Stop'
@@ -45,9 +46,15 @@ $script:MailboxDir = Join-Path $script:ConfigDir ('ipc-session-' + $script:Sessi
 $script:MailboxActive = $false
 $script:Busy = $false
 $script:QueueTickActive = $false
+$script:WatchdogStates = @{}
+$script:WatchdogEnabled = $false
+$script:StopQueue = $null
 
 function Show-Error([string]$message) {
-    [void][System.Windows.Forms.MessageBox]::Show($message, 'Program Starter', 'OK', 'Error')
+    $wasDialogOpen=$script:DialogOpen
+    $script:DialogOpen=$true
+    try { [void][System.Windows.Forms.MessageBox]::Show($message, 'Program Starter', 'OK', 'Error') }
+    finally { $script:DialogOpen=$wasDialogOpen }
 }
 function Normalize-ProcessName([string]$name) {
     $name = $name.Trim()
@@ -66,6 +73,7 @@ function Get-SessionProcesses {
     }
 }
 # Configuration and detection logic is kept separate from the GUI for testing.
+. (Join-Path $PSScriptRoot 'ProgramStarter.Lifecycle.ps1')
 . (Join-Path $PSScriptRoot 'ProgramStarter.Launch.ps1')
 . (Join-Path $PSScriptRoot 'ProgramStarter.Core.ps1')
 . (Join-Path $PSScriptRoot 'ProgramStarter.UI.ps1')
@@ -73,6 +81,7 @@ function Get-SessionProcesses {
 
 try {
     $script:CommandSpec = New-CommandSpec $ProfileName $ProfileId $Group ([bool]$RunMissing) ([bool]$CheckOnly) ([bool]$StartHidden) ([bool]$AsJson)
+    if ($CheckOnly -and $RestartIfRunning) { throw '-CheckOnly cannot be combined with -RestartIfRunning.' }
     if ($CheckOnly) { Invoke-CheckOnly $script:CommandSpec; exit $script:CheckExitCode }
 } catch {
     Write-Error $_.Exception.Message -ErrorAction Continue
@@ -252,6 +261,7 @@ function Show-ProgramEditor($existing, $discovered) {
                 id = $id; name = $name; process = $process; starter = $starter
                 arguments = $fields.arguments.Text; workingDirectory = $working; processPath = $processPath
                 launchPolicy = if ($existing) { $existing.launchPolicy } else { New-LaunchPolicy }
+                lifecyclePolicy = if ($existing) { $existing.lifecyclePolicy } else { New-LifecyclePolicy }
             }
             $dialog.DialogResult = 'OK'; $dialog.Close()
         } catch { Show-Error $_.Exception.Message }
@@ -539,6 +549,7 @@ function Commit-Config($programs,$groups,$profiles,[bool]$tray,[string]$groupId 
         $config = Convert-Config (New-Config $programs $groups $profiles $tray)
         Save-Config $config
     } catch { Show-Error ("Could not save configuration: " + $_.Exception.Message); return $false }
+    Disable-Watchdog
     $script:Programs = @($config.programs)
     $script:Groups = @($config.groups)
     $script:Profiles = @($config.profiles)
@@ -689,6 +700,179 @@ function Show-LaunchHistory {
         try { Set-ControlTheme $dialog $script:Dark } catch {}
         [void]$dialog.ShowDialog($script:Form)
     } finally { $dialog.Dispose(); $script:DialogOpen=$false }
+}
+
+function Disable-Watchdog {
+    $script:WatchdogEnabled=$false
+    $script:WatchdogStates=@{}
+    if ($script:WatchdogCheck -and $script:WatchdogCheck.Checked) { $script:WatchdogCheck.Checked=$false }
+    if ($script:TrayWatchdog) { $script:TrayWatchdog.Checked=$false }
+}
+function Update-Watchdog {
+    if (-not $script:WatchdogEnabled -or $script:Busy -or $script:DialogOpen -or $script:QueueTickActive -or $script:ExitRequested) { return }
+    foreach ($p in $script:Programs) {
+        if (-not $p.lifecyclePolicy.watchdog -or -not $p.processPath -or -not (ConvertTo-MatchPath $p.processPath)) { continue }
+        if (@($script:Programs | Where-Object { Test-OverlappingTarget $p $_ }).Count) { continue }
+        if (-not $script:RowsById.ContainsKey($p.id)) { continue }
+        if (-not $script:WatchdogStates.ContainsKey($p.id)) { $script:WatchdogStates[$p.id]=New-WatchdogState }
+        if (Test-WatchdogTrigger $script:WatchdogStates[$p.id] $script:RowsById[$p.id].status ([datetime]::UtcNow)) {
+            Write-LaunchLog 'WATCHDOG_REQUEST' $p
+            Begin-Queue @([pscustomobject]@{program=$p;delaySeconds=0}) ('Watchdog: '+$p.name)
+            return
+        }
+    }
+}
+function Show-LifecycleEditor {
+    if ($script:Busy -or $script:DialogOpen) { return }
+    $program=Get-SelectedProgram
+    if (-not $program) { return }
+    $script:DialogOpen=$true
+    $dialog=New-Object Windows.Forms.Form
+    $dialog.Text="Lifecycle policy - $($program.name)"
+    $dialog.Size=New-Object Drawing.Size(650,350)
+    $dialog.MinimumSize=New-Object Drawing.Size(550,340)
+    $dialog.StartPosition='CenterParent'; $dialog.Font=$script:Form.Font
+    $layout=New-Object Windows.Forms.TableLayoutPanel
+    $layout.Dock='Fill'; $layout.Padding=New-Object Windows.Forms.Padding(12)
+    $layout.ColumnCount=1; $layout.RowCount=5
+    foreach ($i in 0..4) {
+        $style=if ($i -eq 3) { New-Object Windows.Forms.RowStyle('Percent',100) } else { New-Object Windows.Forms.RowStyle('AutoSize') }
+        [void]$layout.RowStyles.Add($style)
+    }
+    $dialog.Controls.Add($layout)
+    $watch=New-Object Windows.Forms.CheckBox
+    $watch.Text='Eligible for optional watchdog restart'; $watch.AutoSize=$true
+    $watch.Checked=$program.lifecyclePolicy.watchdog
+    $layout.Controls.Add($watch,0,0)
+    $protect=New-Object Windows.Forms.CheckBox
+    $protect.Text='Protect from Stop / Restart commands'; $protect.AutoSize=$true
+    $protect.Checked=$program.lifecyclePolicy.protectFromStop
+    $layout.Controls.Add($protect,0,1)
+    $numbers=New-Flow
+    $numbers.Controls.Add((New-Label 'Graceful stop timeout (seconds):'))
+    $seconds=New-Object Windows.Forms.NumericUpDown
+    $seconds.Minimum=5; $seconds.Maximum=120; $seconds.Value=$program.lifecyclePolicy.stopTimeoutSeconds
+    $numbers.Controls.Add($seconds); $layout.Controls.Add($numbers,0,2)
+    $hint=New-Label "A verified executable path is required for stop/restart and watchdog use.`nWatchdog is OFF at every new session. Enable it explicitly on the main window.`nIt only restarts apps observed running, after 10 seconds missing; max 3/hour.`nStop asks the app to close its main window. It never force-kills."
+    $hint.MaximumSize=New-Object Drawing.Size(550,0)
+    $layout.Controls.Add($hint,0,3)
+    $buttons=New-Flow; $buttons.FlowDirection='RightToLeft'
+    $save=New-Button 'Save' {
+        try {
+            if ($watch.Checked -and (-not $program.processPath -or -not (ConvertTo-MatchPath $program.processPath))) { throw 'Set a full monitored executable path before enabling watchdog.' }
+            if ($watch.Checked -and @($script:Programs | Where-Object { Test-OverlappingTarget $program $_ }).Count) { throw 'Resolve overlapping process detection targets before enabling watchdog.' }
+            $copy=$program | Select-Object *
+            $copy.lifecyclePolicy=Convert-LifecyclePolicy ([pscustomobject]@{watchdog=$watch.Checked;protectFromStop=$protect.Checked;stopTimeoutSeconds=[int]$seconds.Value})
+            $ok=Commit-Config @($script:Programs | ForEach-Object { if ($_.id -eq $program.id) { $copy } else { $_ } }) $script:Groups $script:Profiles $script:TrayMode
+            if ($ok) { $dialog.DialogResult='OK'; $dialog.Close() }
+        } catch { Show-Error $_.Exception.Message }
+    }
+    $cancel=New-Button 'Cancel' { $dialog.DialogResult='Cancel'; $dialog.Close() }
+    $buttons.Controls.Add($cancel); $buttons.Controls.Add($save); $layout.Controls.Add($buttons,0,4)
+    $dialog.AcceptButton=$save; $dialog.CancelButton=$cancel
+    try {
+        try { Set-ControlTheme $dialog $script:Dark } catch {}
+        [void]$dialog.ShowDialog($script:Form)
+    } finally { $dialog.Dispose(); $script:DialogOpen=$false }
+}
+function Finish-StopQueue([bool]$cancelled) {
+    $q=$script:StopQueue
+    if (-not $q) { return }
+    $script:StopQueue=$null
+    $script:QueueTimer.Stop()
+    Set-QueueBusy $false
+    $prefix=if ($cancelled) { 'Cancelled' } else { 'Finished' }
+    $script:Message.Text="$prefix $($q.label): $($q.stopped) closed, $($q.skipped) skipped, $($q.errors.Count) errors."
+    Write-LaunchLog $(if ($cancelled) {'STOP_QUEUE_CANCEL'} else {'STOP_QUEUE_COMPLETE'}) $null
+    Update-Status
+    if ($q.errors.Count) {
+        if ($script:Form.Visible) { Show-Error ($q.errors -join "`n`n") }
+        else { $script:LastQueueErrors=$q.errors -join "`n`n"; $script:Tray.ShowBalloonTip(4000,'Program Starter',$script:Message.Text,'Warning') }
+    }
+}
+function Update-StopQueue {
+    if ($script:QueueTickActive -or -not $script:StopQueue) { return }
+    $script:QueueTickActive=$true
+    $script:QueueTimer.Stop()
+    $restart=$null
+    try {
+        $q=$script:StopQueue
+        if ($q.cancelRequested) { Finish-StopQueue $true; return }
+        if ($q.index -ge $q.programs.Count) { Finish-StopQueue $false; return }
+        $p=$q.programs[$q.index]
+        try {
+            $status=Get-LaunchProcessStatus $p
+            if ($q.phase -eq 'Waiting') {
+                if ($status -eq 'Not running') {
+                    $q.stopped++
+                    Write-LaunchLog 'STOPPED' $p
+                    if ($q.restart) { $restart=$p }
+                } elseif ([datetime]::UtcNow -ge $q.deadline) { throw 'Graceful close timed out. No force-kill or restart was attempted.' }
+                else { $script:Message.Text="Waiting for $($p.name) to close..."; return }
+            } elseif ($status -eq 'Not running') {
+                $q.skipped++
+                Write-LaunchLog 'STOP_SKIP_NOT_RUNNING' $p
+            } elseif ($status -ne 'Running') { throw "Cannot safely stop: $status." }
+            else {
+                $reason=Get-StopProtection $p $script:Programs $script:Groups $script:Profiles $q.bulk
+                if ($reason) {
+                    $q.skipped++
+                    $q.errors+=@("$($p.name): $reason")
+                    Write-LaunchLog 'STOP_PROTECTED' $p
+                } else {
+                    Write-LaunchLog 'STOP_REQUEST' $p
+                    Request-GracefulProgramClose $p
+                    $q.phase='Waiting'
+                    $q.deadline=[datetime]::UtcNow.AddSeconds($p.lifecyclePolicy.stopTimeoutSeconds)
+                    return
+                }
+            }
+        } catch {
+            $q.errors+=@("$($p.name): $($_.Exception.Message)")
+            Write-LaunchLog 'STOP_FAILED' $p
+        }
+        $q.index++; $q.phase='Gate'
+        if ($q.cancelRequested) { $restart=$null; Finish-StopQueue $true }
+        elseif ($q.index -ge $q.programs.Count) { Finish-StopQueue $false }
+    } finally {
+        $script:QueueTickActive=$false
+        if ($script:StopQueue -and -not $script:Form.IsDisposed) { $script:QueueTimer.Start() }
+    }
+    if ($restart -and -not $script:ExitRequested) {
+        Write-LaunchLog 'RESTART_REQUEST' $restart
+        Begin-Queue @([pscustomobject]@{program=$restart;delaySeconds=0}) ('Restart: '+$restart.name)
+    }
+}
+function Begin-StopQueue($programs,[string]$label,[bool]$restart,[bool]$bulk) {
+    if ($script:Busy -or $script:DialogOpen -or $script:QueueTickActive) { return }
+    $programs=@($programs | Where-Object { $_ })
+    if (-not $programs.Count) { return }
+    $script:DialogOpen=$true
+    try {
+        $message="Gracefully close $label? Applications may prompt you to save your work. Nothing will be force-killed. Watchdog will be paused."
+        if ($bulk) { $message+="`nShared applications, protected apps and running prerequisites will be skipped." }
+        elseif (Test-SharedMembership $programs[0] $script:Groups $script:Profiles) { $message+="`nThis application belongs to multiple groups or profiles; other uses may be affected." }
+        if ($restart) { $message+="`nAfter the process exits, request a normal dependency-aware launch." }
+        $answer=[Windows.Forms.MessageBox]::Show($message,'Confirm graceful close','YesNo','Question')
+    } finally { $script:DialogOpen=$false }
+    if ($answer -ne 'Yes') { return }
+    Disable-Watchdog
+    $script:StopQueue=@{programs=$programs;label=$label;index=0;phase='Gate';deadline=$null;restart=$restart;bulk=$bulk;cancelRequested=$false;stopped=0;skipped=0;errors=@()}
+    Set-QueueBusy $true
+    $script:QueueTimer.Start()
+}
+function Stop-SelectedApplication([bool]$restart) {
+    if ($script:Busy -or $script:DialogOpen) { return }
+    $program=Get-SelectedProgram
+    if ($program) { Begin-StopQueue @($program) $program.name $restart $false }
+}
+function Stop-SelectedProfile {
+    if ($script:Busy -or $script:DialogOpen) { return }
+    $launchProfile=Get-SelectedProfile
+    if (-not $launchProfile) { Show-Error 'Select a launch profile first.'; return }
+    $programs=@($launchProfile.steps | ForEach-Object { Get-ProgramById $_.programId })
+    [array]::Reverse($programs)
+    Begin-StopQueue $programs ('profile '+$launchProfile.name) $false $true
 }
 
 function Show-CollectionEditor($existing,[bool]$isProfile) {
@@ -911,6 +1095,8 @@ function Set-QueueBusy([bool]$busy) {
     $script:TrayRunAll.Enabled = -not $busy
     $script:TrayProfiles.Enabled = -not $busy
     $script:TrayCancel.Enabled = $busy
+    $script:WatchdogCheck.Enabled = -not $busy
+    $script:TrayWatchdog.Enabled = -not $busy
 }
 function Finish-Queue([bool]$cancelled) {
     if (-not $script:Queue) { return }
@@ -933,6 +1119,10 @@ function Finish-Queue([bool]$cancelled) {
     }
 }
 function Request-CancelQueue {
+    if ($script:StopQueue) {
+        if ($script:QueueTickActive) { $script:StopQueue.cancelRequested=$true } else { Finish-StopQueue $true }
+        return
+    }
     if (-not $script:Queue) { return }
     if ($script:QueueTickActive) {
         $script:Queue.cancelRequested = $true
@@ -1120,12 +1310,19 @@ function Report-AutomationError([string]$message) {
     }
 }
 function Invoke-AutomationCommand($spec,$selection) {
+    if ($spec.action -eq 'restart-exit') {
+        Write-LaunchLog 'INSTANCE_RESTART_EXIT' $null
+        $script:WatchdogEnabled=$false
+        $script:ExitRequested=$true
+        $script:Form.Close()
+        return
+    }
     if ($spec.action -eq 'open') { Show-MainWindow; return }
     if ($spec.action -eq 'hidden') { return }
     if ($spec.action -eq 'run') { Begin-Queue $selection.steps $selection.label }
 }
 function Receive-AutomationCommand {
-    if ($script:MailboxActive -or $script:QueueTickActive) { return }
+    if ($script:MailboxActive -or $script:QueueTickActive -or $script:ExitRequested) { return }
     if (-not (Test-Path -LiteralPath $script:MailboxDir -PathType Container)) { return }
     $script:MailboxActive = $true
     try {
@@ -1142,6 +1339,9 @@ function Receive-AutomationCommand {
             if ((Get-Item -LiteralPath $claimed).Length -gt 16384) { throw 'Command request too large.' }
             $raw = Get-Content -LiteralPath $claimed -Raw -Encoding UTF8 | ConvertFrom-Json
             $spec = Confirm-MailboxRequest $raw $id ([datetime]::UtcNow)
+            if ($spec.action -eq 'restart-exit' -and -not (Test-InstanceRestartAllowed $script:Busy $script:DialogOpen $script:Pending ([datetime]::Now))) {
+                throw 'Cannot restart while a queue, dialog or startup grace period is active. Wait, then try again.'
+            }
             if ($spec.action -eq 'open' -and $script:DialogOpen) { throw 'A Program Starter dialog is open. Close it before opening the main window.' }
             if ($spec.action -eq 'run') {
                 if ($script:Busy -or $script:DialogOpen) { throw 'Program Starter is busy. Wait for the current queue or dialog to finish.' }
@@ -1304,19 +1504,44 @@ $script:Mutex = [System.Threading.Mutex]::new($false,'Local\ProgramStarter-v2')
 $ownsMutex = $false
 try { $ownsMutex = $script:Mutex.WaitOne(0) } catch [System.Threading.AbandonedMutexException] { $ownsMutex = $true }
 if (-not $ownsMutex) {
-    $script:Mutex.Dispose()
     try {
-        $reply = Send-MailboxCommand $script:CommandSpec
-        if (-not $reply.accepted) { throw $reply.message }
-        Write-Host $reply.message
-        exit 0
+        $restart = $false
+        if ($RestartIfRunning) {
+            $answer = [Windows.Forms.MessageBox]::Show("Program Starter is already running.`n`nExit the existing instance and restart Program Starter? Managed applications will stay running.`n`nYes: restart. No: leave the existing instance running. Cancel: do nothing.",'Restart Program Starter','YesNoCancel','Question')
+            if ($answer -eq 'Cancel') { $script:Mutex.Dispose(); exit 0 }
+            $restart = $answer -eq 'Yes'
+        }
+        if ($restart) {
+            # The old instance may have exited while the prompt was displayed.
+            try { $ownsMutex=$script:Mutex.WaitOne(0) } catch [System.Threading.AbandonedMutexException] { $ownsMutex=$true }
+            if (-not $ownsMutex) {
+                $exitSpec=[pscustomobject]@{action='restart-exit';scope='all';target=''}
+                $reply=Send-MailboxCommand $exitSpec
+                if (-not $reply.accepted) {
+                    if ($reply.message -ne 'Unsupported command request.') { throw $reply.message }
+                    # v2.2/v2.3 reject the new command. Never force-stop a PowerShell host.
+                    $answer=[Windows.Forms.MessageBox]::Show("The running version does not support automatic shutdown.`n`nExit it using its tray menu, then click OK to continue. Cancel leaves it untouched.",'Upgrade Program Starter','OKCancel','Information')
+                    if ($answer -ne 'OK') { $script:Mutex.Dispose(); exit 0 }
+                }
+                try { $ownsMutex=$script:Mutex.WaitOne(30000) } catch [System.Threading.AbandonedMutexException] { $ownsMutex=$true }
+                if (-not $ownsMutex) { throw 'The existing instance did not exit in time. No second instance was started.' }
+            }
+        } else {
+            $reply = Send-MailboxCommand $script:CommandSpec
+            if (-not $reply.accepted) { throw $reply.message }
+            Write-Host $reply.message
+            $script:Mutex.Dispose()
+            exit 0
+        }
     } catch {
+        if ($ownsMutex) { $script:Mutex.ReleaseMutex() }
+        $script:Mutex.Dispose()
         Write-Error $_.Exception.Message -ErrorAction Continue
-        # Hidden shortcuts have no visible console; make delivery failures clear.
-        if ($StartHidden -or $script:CommandSpec.action -eq 'open') { Show-Error $_.Exception.Message }
+        if ($RestartIfRunning -or $StartHidden -or $script:CommandSpec.action -eq 'open') { Show-Error $_.Exception.Message }
         exit 1
     }
 }
+
 try {
     $config = Load-Config
     $script:Programs = @($config.programs)
@@ -1345,7 +1570,7 @@ try {
 $script:Ui = Read-UiPreferences
 $script:ColumnDefinitions = @(Get-ColumnDefinitions)
 $script:Form = New-Object Windows.Forms.Form
-$script:Form.Text = 'Program Starter 2.3'
+$script:Form.Text = 'Program Starter 2.4'
 $script:Form.Size = New-Object Drawing.Size(1240,780)
 $script:Form.MinimumSize = New-Object Drawing.Size(790,620)
 $script:Form.StartPosition = 'CenterScreen'
@@ -1363,7 +1588,7 @@ foreach ($style in @('AutoSize','AutoSize','AutoSize','AutoSize','AutoSize','Aut
     else { [void]$main.RowStyles.Add((New-Object Windows.Forms.RowStyle('AutoSize'))) }
 }
 $script:Form.Controls.Add($main)
-$title = New-Label 'Program Starter 2.3'
+$title = New-Label 'Program Starter 2.4'
 $title.Font = New-Object Drawing.Font('Segoe UI',18,[Drawing.FontStyle]::Bold)
 $main.Controls.Add($title,0,0)
 $main.Controls.Add((New-Label 'Groups, search and status filter the list. Launch profiles always use their own order and membership.'),0,1)
@@ -1383,6 +1608,7 @@ $script:ProfileCombo = New-Combo
 $profilePanel.Controls.Add($script:ProfileCombo)
 $script:RunProfileButton = New-Button 'Run profile' { Invoke-Profile (Get-SelectedProfile) }
 $profilePanel.Controls.Add($script:RunProfileButton)
+$profilePanel.Controls.Add((New-Button 'Stop profile...' { Stop-SelectedProfile }))
 $profilePanel.Controls.Add((New-Button 'New profile...' { Edit-Collection $true $true }))
 $profilePanel.Controls.Add((New-Button 'Edit profile...' { Edit-Collection $true $false }))
 $profilePanel.Controls.Add((New-Button 'Delete profile' { Remove-Collection $true }))
@@ -1429,7 +1655,7 @@ $actions.Controls.Add((New-Button 'Tick missing' {
 }))
 $actions.Controls.Add((New-Button 'Untick all shown' { foreach ($item in $script:List.Items) { $item.Checked = $false } }))
 $actions.Controls.Add((New-Button 'Refresh' { if (-not $script:QueueTickActive) { Update-Status } }))
-$script:CancelButton = New-Button 'Cancel launch queue' { Request-CancelQueue }
+$script:CancelButton = New-Button 'Cancel current queue' { Request-CancelQueue }
 $script:CancelButton.Enabled = $false
 $actions.Controls.Add($script:CancelButton)
 $main.Controls.Add($actions,0,6)
@@ -1529,6 +1755,7 @@ $edit = {
 $script:EditProgramButton = New-Button 'Edit selected...' $edit
 $configuration.Controls.Add($script:EditProgramButton)
 $configuration.Controls.Add((New-Button 'Launch policy...' { Edit-LaunchPolicy }))
+$configuration.Controls.Add((New-Button 'Lifecycle...' { Show-LifecycleEditor }))
 $script:List.Add_DoubleClick($edit)
 $script:MembershipButton = New-Button 'Memberships...' {
     $old = Get-SelectedProgram
@@ -1567,6 +1794,12 @@ $runRow.Add_Click({
     $p = $script:List.SelectedItems[0].Tag
     Begin-Queue @([pscustomobject]@{ program=$p; delaySeconds=0 }) $p.name
 })
+$stopRow=New-Object Windows.Forms.ToolStripMenuItem('Stop selected...')
+$stopRow.Add_Click({ Stop-SelectedApplication $false })
+$restartRow=New-Object Windows.Forms.ToolStripMenuItem('Restart selected...')
+$restartRow.Add_Click({ Stop-SelectedApplication $true })
+$lifecycleRow=New-Object Windows.Forms.ToolStripMenuItem('Lifecycle policy...')
+$lifecycleRow.Add_Click({ Show-LifecycleEditor })
 $tickRow = New-Object Windows.Forms.ToolStripMenuItem('Toggle checkbox')
 $tickRow.Add_Click({ if ($script:List.SelectedItems.Count -eq 1) { $r=$script:List.SelectedItems[0]; $r.Checked = -not $r.Checked } })
 $editRow = New-Object Windows.Forms.ToolStripMenuItem('Edit application...')
@@ -1590,7 +1823,7 @@ $copyMonitor.Add_Click({
         if ($path) { try { [Windows.Forms.Clipboard]::SetText($path) } catch { Show-Error $_.Exception.Message } }
     }
 })
-foreach ($item in @($runRow,$tickRow,(New-Object Windows.Forms.ToolStripSeparator),$editRow,$policyRow,$membershipRow,$removeRow,(New-Object Windows.Forms.ToolStripSeparator),$copyStarter,$copyMonitor)) {
+foreach ($item in @($runRow,$stopRow,$restartRow,$tickRow,(New-Object Windows.Forms.ToolStripSeparator),$editRow,$policyRow,$lifecycleRow,$membershipRow,$removeRow,(New-Object Windows.Forms.ToolStripSeparator),$copyStarter,$copyMonitor)) {
     [void]$script:RowMenu.Items.Add($item)
 }
 $script:List.ContextMenuStrip=$script:RowMenu
@@ -1607,8 +1840,9 @@ $script:RowMenu.Add_Opening({
     if ($script:List.SelectedItems.Count -ne 1) { $e.Cancel=$true; return }
     $row=$script:List.SelectedItems[0]
     $runRow.Enabled=(-not $script:Busy -and $row.SubItems[1].Text -eq 'Not running')
-    foreach ($item in @($editRow,$policyRow,$membershipRow,$removeRow)) { $item.Enabled=-not $script:Busy }
+    foreach ($item in @($editRow,$policyRow,$lifecycleRow,$membershipRow,$removeRow)) { $item.Enabled=-not $script:Busy }
     $copyMonitor.Enabled=[bool]$row.Tag.processPath
+    $stopRow.Enabled=$restartRow.Enabled=(-not $script:Busy -and $row.SubItems[1].Text -eq 'Running' -and [bool]$row.Tag.processPath)
 })
 
 $trayPanel = New-Flow
@@ -1616,6 +1850,17 @@ $script:TrayCheck = New-Object Windows.Forms.CheckBox
 $script:TrayCheck.Text = 'Minimize and close to system tray'
 $script:TrayCheck.AutoSize = $true; $script:TrayCheck.Padding = New-Object Windows.Forms.Padding(4,7,4,4)
 $trayPanel.Controls.Add($script:TrayCheck)
+$script:WatchdogCheck=New-Object Windows.Forms.CheckBox
+$script:WatchdogCheck.Text='Watchdog (this session)'
+$script:WatchdogCheck.AutoSize=$true
+$script:WatchdogCheck.Padding=New-Object Windows.Forms.Padding(4,7,4,4)
+$script:WatchdogCheck.Add_CheckedChanged({
+    $script:WatchdogEnabled=$script:WatchdogCheck.Checked
+    $script:WatchdogStates=@{}
+    if ($script:TrayWatchdog) { $script:TrayWatchdog.Checked=$script:WatchdogEnabled }
+    Write-LaunchLog $(if ($script:WatchdogEnabled) {'WATCHDOG_ENABLED'} else {'WATCHDOG_PAUSED'}) $null
+})
+$trayPanel.Controls.Add($script:WatchdogCheck)
 $trayPanel.Controls.Add((New-Button 'Launch history...' { Show-LaunchHistory }))
 $trayPanel.Controls.Add((New-Button 'Hide to tray' { Hide-MainWindow }))
 $trayPanel.Controls.Add((New-Button 'Exit program' { $script:ExitRequested = $true; $script:Form.Close() }))
@@ -1646,12 +1891,14 @@ $openItem.Add_Click({ Show-MainWindow })
 $script:TrayRunAll = New-Object Windows.Forms.ToolStripMenuItem('Run missing (all groups)')
 $script:TrayRunAll.Add_Click({ if (-not $script:DialogOpen) { Invoke-StartPrograms $false $true } })
 $script:TrayProfiles = New-Object Windows.Forms.ToolStripMenuItem('Run launch profile')
-$script:TrayCancel = New-Object Windows.Forms.ToolStripMenuItem('Cancel launch queue')
+$script:TrayCancel = New-Object Windows.Forms.ToolStripMenuItem('Cancel current queue')
 $script:TrayCancel.Enabled = $false
 $script:TrayCancel.Add_Click({ Request-CancelQueue })
+$script:TrayWatchdog=New-Object Windows.Forms.ToolStripMenuItem('Watchdog (this session)')
+$script:TrayWatchdog.Add_Click({ if (-not $script:Busy -and -not $script:DialogOpen) { $script:WatchdogCheck.Checked=-not $script:WatchdogCheck.Checked } })
 $exitItem = New-Object Windows.Forms.ToolStripMenuItem('Exit')
 $exitItem.Add_Click({ if (-not $script:DialogOpen) { $script:ExitRequested = $true; $script:Form.Close() } })
-foreach ($item in @($openItem,$script:TrayRunAll,$script:TrayProfiles,$script:TrayCancel,$exitItem)) {
+foreach ($item in @($openItem,$script:TrayRunAll,$script:TrayProfiles,$script:TrayCancel,$script:TrayWatchdog,$exitItem)) {
     [void]$script:TrayMenu.Items.Add($item)
 }
 $script:Tray.ContextMenuStrip = $script:TrayMenu
@@ -1663,15 +1910,16 @@ $script:EditPanels = @($groupPanel,$profilePanel,$configuration,$script:TrayChec
 $script:QueueTimer = New-Object Windows.Forms.Timer
 $script:QueueTimer.Interval = 250
 $script:QueueTimer.Add_Tick({
-    try { Update-Queue }
+    try { if ($script:StopQueue) { Update-StopQueue } else { Update-Queue } }
     catch {
+        if ($script:StopQueue) { $script:StopQueue.errors+=@($_.Exception.Message); Finish-StopQueue $true; return }
         if ($script:Queue) { $script:Queue.errors += $_.Exception.Message; Finish-Queue $true }
         else { Show-Error $_.Exception.Message }
     }
 })
 $timer = New-Object Windows.Forms.Timer
 $timer.Interval = 2500
-$timer.Add_Tick({ if ($script:QueueTickActive) { return }; try { Update-Status } catch { $script:Message.Text = 'Refresh failed: ' + $_.Exception.Message } })
+$timer.Add_Tick({ if ($script:QueueTickActive) { return }; try { Update-Status; Update-Watchdog } catch { $script:Message.Text = 'Refresh failed: ' + $_.Exception.Message } })
 $script:MailboxTimer = New-Object Windows.Forms.Timer
 $script:MailboxTimer.Interval=500
 $script:MailboxTimer.Add_Tick({

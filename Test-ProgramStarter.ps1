@@ -8,6 +8,7 @@ function Normalize-ProcessName([string]$name) {
     return $name
 }
 function Expand-PathValue([string]$value) { return [Environment]::ExpandEnvironmentVariables($value.Trim()) }
+. (Join-Path $PSScriptRoot 'ProgramStarter.Lifecycle.ps1')
 . (Join-Path $PSScriptRoot 'ProgramStarter.Launch.ps1')
 . (Join-Path $PSScriptRoot 'ProgramStarter.Core.ps1')
 . (Join-Path $PSScriptRoot 'ProgramStarter.UI.ps1')
@@ -28,7 +29,7 @@ function Assert-Rejected([scriptblock]$action,[string]$description) {
     Assert-Equal $rejected $true $description
 }
 try {
-    foreach ($file in @('ProgramStarter.ps1','ProgramStarter.Core.ps1','ProgramStarter.Launch.ps1','ProgramStarter.UI.ps1','ProgramStarter.Automation.ps1','Test-ProgramStarter.ps1')) {
+    foreach ($file in @('ProgramStarter.ps1','ProgramStarter.Core.ps1','ProgramStarter.Launch.ps1','ProgramStarter.Lifecycle.ps1','ProgramStarter.UI.ps1','ProgramStarter.Automation.ps1','Test-ProgramStarter.ps1')) {
         $tokens = $null; $errors = $null
         [void][System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot $file),[ref]$tokens,[ref]$errors)
         Assert-Equal $errors.Count 0 "PowerShell syntax: $file"
@@ -38,7 +39,7 @@ try {
     [IO.File]::WriteAllText($script:ConfigPath,$legacy)
     $cfg = Load-Config
     Assert-Equal $script:Migrated $true 'Migration triggered'
-    Assert-Equal $cfg.version 3 'Migrated version'
+    Assert-Equal $cfg.version 4 'Migrated version'
     Assert-Equal $cfg.programs.Count 2 'All v1 entries retained'
     Assert-Equal $cfg.programs[0].id 'a' 'Original ID retained'
     Assert-Equal $cfg.programs[0].process 'demo' 'Filename normalized'
@@ -309,14 +310,14 @@ try {
     $badRequest.action='execute-arbitrary'
     Assert-Rejected { Confirm-MailboxRequest $badRequest $badRequest.id ([datetime]::UtcNow) } 'Unsupported mailbox operation rejected'
 
-    # v2 -> v3 migration and launch policies; preserve membership and profile data.
+    # v2 -> v4 migration and launch policies; preserve membership and profile data.
     $v2 = $fixture | Select-Object *
     $v2.version=2
     $v2.programs=@($fixture.programs | Select-Object * -ExcludeProperty launchPolicy)
     $v2Json=ConvertTo-Json -InputObject $v2 -Depth 12
     [IO.File]::WriteAllText($script:ConfigPath,$v2Json)
     $migrated=Load-Config
-    Assert-Equal $migrated.version 3 'Version 2 migrated to schema 3'
+    Assert-Equal $migrated.version 4 'Version 2 migrated to schema 4'
     Assert-Equal $script:MigratedFrom 2 'Migration identifies version 2'
     Assert-Equal ([IO.File]::ReadAllText($script:ConfigPath + '.v2.bak')) $v2Json 'Exact original version 2 backup'
     Assert-Equal $migrated.profiles[0].steps[1].delaySeconds 11 'Migration retains profile-specific delay'
@@ -410,6 +411,126 @@ try {
     Invoke-QueueStep
     Assert-Equal $script:Finished $true 'Readiness success advances queue'
     Assert-Equal $script:LaunchCount 2 'New explicit queue launches once'
+
+    # Schema 3 migration retains launch policies and defaults to passive monitoring.
+    $v3=Read-PortableConfig $portable
+    $v3.version=3
+    $v3.programs=@($v3.programs | Select-Object * -ExcludeProperty lifecyclePolicy)
+    $v3Json=ConvertTo-Json -InputObject $v3 -Depth 12
+    [IO.File]::WriteAllText($script:ConfigPath,$v3Json)
+    $v4=Load-Config
+    Assert-Equal $v4.version 4 'Schema 3 migration to schema 4'
+    Assert-Equal ([IO.File]::ReadAllText($script:ConfigPath+'.v3.bak')) $v3Json 'Exact schema 3 migration backup'
+    Assert-Equal $v4.programs[0].launchPolicy.startupGraceSeconds 120 'Launch policy preserved on migration'
+    Assert-Equal $v4.programs[0].lifecyclePolicy.watchdog $false 'Watchdog opt-in by default'
+    $v4.programs[0].lifecyclePolicy.watchdog=$true
+    $v4.programs[0].lifecyclePolicy.protectFromStop=$true
+    $v4.programs[0].lifecyclePolicy.stopTimeoutSeconds=45
+    Save-Config $v4
+    $v4=Load-Config
+    Assert-Equal $v4.programs[0].lifecyclePolicy.stopTimeoutSeconds 45 'Lifecycle timeout persists'
+    Assert-Equal $v4.programs[0].lifecyclePolicy.protectFromStop $true 'Stop protection persists'
+    $v4.programs[0].lifecyclePolicy.stopTimeoutSeconds=0
+    Assert-Rejected { Save-Config $v4 } 'Invalid stop timeout rejected'
+    $v4=Load-Config
+
+    $a=$v4.programs[0]; $b=$v4.programs[1]
+    $a.processPath='C:\A\demo.exe'
+    $a.lifecyclePolicy.protectFromStop=$false
+    $b.process=$a.process; $b.processPath=''
+    Assert-Equal (Test-OverlappingTarget $a $b) $true 'Filename-only alias overlaps exact path'
+    $b.processPath='C:\B\demo.exe'
+    Assert-Equal (Test-OverlappingTarget $a $b) $false 'Different verified paths do not overlap'
+    $b.processPath=$a.processPath
+    Assert-Equal (Test-OverlappingTarget $a $b) $true 'Identical verified paths overlap'
+    $b.processPath='C:\B\demo.exe'
+    $groups=@([pscustomobject]@{members=@($a.id)},[pscustomobject]@{members=@($a.id)})
+    Assert-Equal (Test-SharedMembership $a $groups @()) $true 'Multi-group shared app detected'
+    Assert-Equal (Get-StopProtection $a @($a,$b) $groups @() $true) 'Shared by multiple groups or launch profiles.' 'Bulk shutdown skips shared applications'
+    $a.lifecyclePolicy.protectFromStop=$true
+    Assert-Equal (Get-StopProtection $a @($a) @() @() $false) 'Protected by lifecycle policy.' 'Explicit protection blocks single stop'
+    $a.lifecyclePolicy.protectFromStop=$false
+
+    $now=[datetime]::UtcNow
+    $watch=New-WatchdogState
+    Assert-Equal (Test-WatchdogTrigger $watch 'Not running' $now) $false 'Never-observed program does not start automatically'
+    Assert-Equal (Test-WatchdogTrigger $watch 'Running' $now) $false 'Observed running arms watchdog'
+    Assert-Equal (Test-WatchdogTrigger $watch 'Not running' $now) $false 'First missing observation waits'
+    Assert-Equal (Test-WatchdogTrigger $watch 'Not running' $now.AddSeconds(9)) $false 'Watchdog debounce'
+    Assert-Equal (Test-WatchdogTrigger $watch 'Path unknown' $now.AddSeconds(10)) $false 'Uncertain process status never launches'
+    Assert-Equal (Test-WatchdogTrigger $watch 'Not running' $now.AddSeconds(11)) $false 'Uncertain status resets debounce'
+    Assert-Equal (Test-WatchdogTrigger $watch 'Not running' $now.AddSeconds(21)) $true 'Watchdog one attempt after sustained missing status'
+    Assert-Equal (Test-WatchdogTrigger $watch 'Not running' $now.AddSeconds(100)) $false 'Failed watchdog launch is never retried blindly'
+    $watch.armed=$true; $watch.attempts=@($now,$now,$now)
+    Assert-Equal (Test-WatchdogTrigger $watch 'Not running' $now.AddSeconds(22)) $false 'Hourly cap prevents crash loops'
+    Assert-Equal (Test-InstanceRestartAllowed $true $false @{} $now) $false 'Busy instance cannot restart'
+    Assert-Equal (Test-InstanceRestartAllowed $false $true @{} $now) $false 'Open dialog prevents restart'
+    Assert-Equal (Test-InstanceRestartAllowed $false $false @{target=$now.AddSeconds(60)} $now) $false 'Pending launch prevents restart'
+    Assert-Equal (Test-InstanceRestartAllowed $false $false @{target=$now.AddSeconds(-1)} $now) $true 'Expired grace permits instance restart'
+    $spec=[pscustomobject]@{action='restart-exit';scope='all';target=''}
+    $request=New-MailboxRequest $spec
+    Assert-Equal (Confirm-MailboxRequest $request $request.id $now.AddSeconds(1)).action 'restart-exit' 'Validated graceful exit command'
+    $request.scope='profile-id'; $request.target='p1'
+    Assert-Rejected { Confirm-MailboxRequest $request $request.id $now.AddSeconds(1) } 'Restart command cannot target profile or applications'
+
+    # Exercise the actual restart receiver without exiting a real form.
+    $script:Pending=@{}
+    $script:Busy=$false; $script:DialogOpen=$false; $script:QueueTickActive=$false
+    $script:ExitDispatches=0
+    function Invoke-AutomationCommand($command,$resolved) {
+        if ($command.action -eq 'restart-exit') {
+            $script:ExitDispatches++
+            $script:ExitAcknowledged=[IO.File]::Exists($script:ExpectedResponse)
+        }
+    }
+    $request=New-MailboxRequest $spec
+    $requestPath=Join-Path $script:MailboxDir "request-$($request.id).json"
+    $script:ExpectedResponse=Join-Path $script:MailboxDir "response-$($request.id).json"
+    Write-MailboxJson $requestPath $request
+    Receive-AutomationCommand
+    $response=Get-Content -LiteralPath $script:ExpectedResponse -Raw | ConvertFrom-Json
+    Assert-Equal $response.accepted $true 'Idle instance accepts confirmed restart request'
+    Assert-Equal $script:ExitDispatches 1 'Exit dispatched exactly once'
+    Assert-Equal $script:ExitAcknowledged $true 'Restart acknowledgement precedes closure'
+    $script:Pending['example']=[datetime]::Now.AddSeconds(60)
+    $request=New-MailboxRequest $spec
+    $requestPath=Join-Path $script:MailboxDir "request-$($request.id).json"
+    $script:ExpectedResponse=Join-Path $script:MailboxDir "response-$($request.id).json"
+    Write-MailboxJson $requestPath $request
+    Receive-AutomationCommand
+    $response=Get-Content -LiteralPath $script:ExpectedResponse -Raw | ConvertFrom-Json
+    Assert-Equal $response.accepted $false 'Restart rejected during startup grace'
+    Assert-Equal $script:ExitDispatches 1 'Rejected restart does not close instance'
+
+    # Real graceful-stop queue, using simulated process status and close requests.
+    $definition=$ast.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Update-StopQueue' },$true)
+    . ([scriptblock]::Create($definition.Extent.Text))
+    $script:CloseCount=0; $script:RestartCount=0; $script:StopStatus='Running'
+    function Get-LaunchProcessStatus($program) { return $script:StopStatus }
+    function Get-StopProtection($program,$programs,$groups,$profiles,[bool]$bulk) { return '' }
+    function Request-GracefulProgramClose($program) { $script:CloseCount++ }
+    function Finish-StopQueue([bool]$cancelled) { $script:FinishedStop=$script:StopQueue; $script:StopQueue=$null }
+    function Begin-Queue($steps,$label) { $script:RestartCount++ }
+    $script:ExitRequested=$false
+    function New-TestStopQueue {
+        $script:StopQueue=@{programs=@($a);label='Test';index=0;phase='Gate';deadline=$null;restart=$true;bulk=$false;cancelRequested=$false;stopped=0;skipped=0;errors=@()}
+    }
+    New-TestStopQueue
+    Update-StopQueue
+    Assert-Equal $script:CloseCount 1 'Graceful close dispatched once'
+    Update-StopQueue
+    Assert-Equal $script:CloseCount 1 'Waiting does not resend close signal'
+    Assert-Equal $script:RestartCount 0 'Restart waits for verified process exit'
+    $script:StopStatus='Not running'
+    Update-StopQueue
+    Assert-Equal $script:RestartCount 1 'Restart dispatched after confirmed exit'
+    $script:StopStatus='Running'
+    New-TestStopQueue
+    Update-StopQueue
+    $script:StopQueue.deadline=[datetime]::UtcNow.AddSeconds(-1)
+    Update-StopQueue
+    Assert-Equal $script:RestartCount 1 'Timeout never relaunches still-running process'
+    Assert-Equal $script:FinishedStop.errors.Count 1 'Graceful close timeout recorded'
 
     Write-Host "`nAll $script:Passed checks passed." -ForegroundColor Green
 } finally {

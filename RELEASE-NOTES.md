@@ -1,38 +1,37 @@
-# Program Starter v2.3
+# Program Starter v2.4
 
-Intelligent launch management for Windows 11.
+Application lifecycle management for Windows 11.
 
 ## Added
 
-- Per-application launch policies accessible through **Launch policy...** and the application context menu.
-- Prerequisite dependencies using stable application IDs, with cycle, self-reference and missing-reference validation.
-- Configurable startup grace periods, prerequisite timeouts and readiness timeouts.
-- Optional readiness conditions: matching process, main window, Windows service, local TCP port and local file/folder.
-- Optional waiting for application readiness before progressing through a launch queue.
-- Launch history viewer showing recent queue, dependency, readiness and launch events.
+- Both launchers prompt to restart an existing instance when opened without arguments, including hidden-console mode.
+- Graceful single-instance shutdown handshake: wait for the resident instance to exit before launching the replacement. Existing managed apps stay running.
+- Optional `-RestartIfRunning` for explicit command-line invocations. Unattended shortcuts, profile launches and check-only operations retain their existing behaviour.
+- Per-application lifecycle policies: stop timeout, stop/restart protection and watchdog eligibility.
+- Graceful stop and restart commands on application context menus.
+- Reverse-order profile shutdown with shared-app protection.
+- Opt-in session watchdog: monitor previously running apps and request recovery after sustained disappearance, with one attempt per running cycle and a three-request hourly cap.
+- Lifecycle and watchdog events in launch history.
 
-## Improved
+## Safety and compatibility
 
-- Profile, group, checked-app and command-line launches share the same dependency-aware queue.
-- Dependency failures skip the affected launch and report errors rather than retrying; other steps can continue.
-- Retains independent profile order and delays and rechecks prerequisites after a delay.
-- Deleting an application removes dependency references as well as memberships.
-- Retains the UAC re-entry guard, pending reservation before ShellExecute, 60-second default grace, single-instance forwarding, and path-aware process detection.
-- Readiness checks are opt-in and never trigger monitoring-based restarts.
+- Stop uses normal window closure, never force-kills; exact executable paths are required. Ambiguous, inaccessible, protected and still-needed apps are skipped.
+- Restart of an app waits for verified process exit and uses the existing dependency-aware launch queue.
+- Restarting Program Starter is refused while a queue, modal dialog or startup grace period is active.
+- Watchdog is disabled on every new session and paused by configuration changes or deliberate stop/restart. The default launch behaviour and UAC protections remain unchanged.
+- For a resident v2.2/v2.3 instance, the new launcher prompts for manual tray exit because those releases lack the graceful-exit command.
 
-## Configuration migration
+## Migration
 
-Configuration schema advances to version 3. Existing v1/v2 files migrate automatically; the original is retained as `programs.json.v1.bak` or `programs.json.v2.bak`. Existing independent group/profile memberships, stable IDs, startup delays, paths, and tray settings are preserved. No new dependency or readiness wait is enabled by default.
-
-Portable configuration import supports schema versions 1, 2 and 3; exports include launch policies. Existing UI preferences remain separate.
+Configuration schema 4 automatically migrates v1–v3 configurations with versioned backups, preserving applications, launch policies, groups, profiles, delays, and interface preferences. New lifecycle features are opt-in. Import supports all four schema versions; exports include lifecycle policies.
 
 ## Upgrade
 
-1. Exit the existing Program Starter completely, including the tray icon.
-2. Extract and replace all distribution files, including the new `ProgramStarter.Launch.ps1`.
-3. Open `ProgramStarter-Hidden.cmd` (or the normal console launcher).
-4. Optionally configure launch policies on selected applications.
+1. Extract all files, including the new lifecycle module.
+2. Fully exit the old instance or follow the launcher prompt.
+3. Start with either launcher (use the hidden one to avoid a persistent console).
+4. Optionally configure lifecycle policies.
 
 ## Tests
 
-The included `Test-ProgramStarter.cmd` runs the PowerShell syntax and isolated regression suite, including migration, dependency validation and mocked queue progression. No real applications are launched by the test suite. Windows GUI and UAC behaviour should be verified on the target machine.
+The included Windows regression suite adds schema migration, overlap/shared protection, watchdog rate limiting, restart acknowledgement, busy-instance rejection, and simulated graceful stop/restart tests. Windows GUI and real close/UAC behaviour require testing on Windows.

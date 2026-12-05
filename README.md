@@ -1,4 +1,4 @@
-# Program Starter 2.3
+# Program Starter 2.4
 
 **Requirements:** Windows 11 / Windows PowerShell 5.1 (included with Windows).
 
@@ -7,21 +7,82 @@
 1. Close the original Program Starter window completely.
 2. Extract the ZIP into a folder (e.g. `C:\Tools\ProgramStarter-v2`).
 
-   Alternatively, replace the old launcher and script with **all files** in the ZIP. The `ProgramStarter.Core.ps1`, `ProgramStarter.UI.ps1`, `ProgramStarter.Automation.ps1` and new `ProgramStarter.Launch.ps1` files are required.
+   Alternatively, replace the old launcher and script with **all files** in the ZIP. The `ProgramStarter.Core.ps1`, `ProgramStarter.UI.ps1`, `ProgramStarter.Automation.ps1`, `ProgramStarter.Launch.ps1` and new `ProgramStarter.Lifecycle.ps1` files are required.
 3. Double-click `ProgramStarter.cmd`.
 4. Your original applications, filenames, launch commands, arguments, and working directories are retained. Migration happens on first startup. They initially appear under **All programs** and **Ungrouped**; no group or profile memberships are assumed.
 
-## Upgrade from 2.0, 2.0.1, 2.1 or 2.2
+## Upgrade from 2.0, 2.0.1, 2.1, 2.2 or 2.3
 
-Close Program Starter completely (including the tray icon) and replace all files. The v2 configuration migrates automatically to schema 3, preserving the original as `programs.json.v2.bak`. Programs, groups, profiles, IDs, paths, tray settings, profile order and delays are retained. New launch policies default to the previous behaviour; view preferences and existing shortcuts remain compatible if you retain the installation directory.
+Close Program Starter completely (including the tray icon) and replace all files. The v1, v2 or v3 configuration migrates automatically to schema 4, preserving the original as the corresponding `programs.json.v1.bak`, `programs.json.v2.bak` or `programs.json.v3.bak`. Programs, groups, profiles, IDs, paths, tray settings, profile order and delays are retained. Existing launch policies are retained; new lifecycle policies default to passive monitoring; view preferences and existing shortcuts remain compatible if you retain the installation directory.
 
 ### UAC and slow-starting applications
 
-The launch queue is paused while a launch request is in progress. Pending status is reserved before invoking Windows, and the configurable startup grace period (60 seconds by default) begins when the request returns. Filename-only monitoring no longer reads executable paths. Monitoring does not restart closed apps.
+The launch queue is paused while a launch request is in progress. Pending status is reserved before invoking Windows, and the configurable startup grace period (60 seconds by default) begins when the request returns. Filename-only monitoring no longer reads executable paths. Monitoring does not restart closed apps unless you explicitly opt in to the new watchdog for the current session.
 
 The local `launch.log` in the configuration folder records launch requests, returns, failures, readiness checks, dependency waits and skips without starter paths or arguments. If multiple elevation prompts occur with only one request, examine whether the application or its starter is invoking elevation itself. Do not disable UAC.
 
-## What's new in 2.3: intelligent launch management
+## What's new in 2.4: application lifecycle management
+
+### Restart Program Starter itself
+
+Double-click either launcher without arguments. If a resident v2.4 instance is found, the new launcher asks:
+
+- **Yes:** Ask the resident instance to exit gracefully, wait for its single-instance lock to be released, then start this copy with the original arguments. Running managed applications are left alone.
+- **No:** Leave the resident instance running and forward the original command (normally open its window).
+- **Cancel:** Do nothing.
+
+Restart is refused while a launch/stop queue, modal dialog or unexpired launch grace period is active. The utility never force-kills a PowerShell process and will not start a second instance if the existing one does not exit. It waits up to 30 seconds for the single-instance lock after the exit acknowledgement.
+
+If the running version is v2.2 or v2.3, it does not understand the new graceful exit protocol. Exit it using the tray menu when prompted, then click OK; the new instance waits for its lock. Versions before v2.2 must be exited manually before upgrading.
+
+To preserve unattended automation, launchers with explicit arguments and existing shortcuts keep their previous forwarding behaviour. Add `-RestartIfRunning` to explicitly request the prompt for such an invocation:
+
+```powershell
+.\ProgramStarter-Hidden.cmd
+.\ProgramStarter-Hidden.cmd -StartHidden -RestartIfRunning
+.\ProgramStarter-Hidden.cmd -Profile "Gaming Evening" -RestartIfRunning
+```
+
+The last two examples prompt even though arguments are supplied. Direct script invocation also supports the switch. Check-only is read-only and cannot be combined with restart.
+
+### Lifecycle policies
+
+Highlight an application and choose **Lifecycle...**, or right-click it and choose **Lifecycle policy...**.
+
+| Setting | Default |
+| --- | --- |
+| Eligible for optional watchdog restart | Off |
+| Protect from Stop / Restart commands | Off |
+| Graceful stop timeout | 30 seconds (5–120 seconds) |
+
+All existing launch policies and settings remain available. Stop/restart and watchdog require a full monitored executable path.
+
+### Graceful stop and restart
+
+- Right-click a running application and choose **Stop selected...** or **Restart selected...**. Confirm the action.
+- Stop requests a normal application-window close, then waits asynchronously for the matching process to exit. Applications can still ask you to save unsaved work.
+- Restart starts the normal dependency-aware launch queue only after the monitored process is verified absent. If it does not exit, no kill or restart is attempted.
+- **Stop profile...** processes the selected profile in reverse startup order. It does not launch or stop anything outside that selection.
+- Profile shutdown skips apps that belong to multiple groups or multiple profiles. Single-app shutdown warns about shared membership. Explicit stop protection, overlapping targets, running/uncertain dependent apps and unverified paths block shutdown for both modes.
+- Multiple exact matching processes, inaccessible same-name processes, no closable main window, elevated access restrictions and apps that minimize to tray instead of exiting may require closing manually.
+- The **Cancel current queue** button cancels remaining steps; it cannot undo a close request already sent.
+
+### Opt-in watchdog
+
+This is deliberately a two-step opt-in:
+
+1. Mark an app as eligible in **Lifecycle...**.
+2. Tick **Watchdog (this session)** in the main window or tray menu.
+
+The watchdog is disabled at every new Program Starter session, including after restarting. It does not start apps that were never observed running. It waits for at least 10 seconds of missing status, then submits a normal launch queue request for the app. Uncertain paths and starting status are not treated as missing. Exact path detection is required and overlapping targets are skipped.
+
+There is at most one request per observed running cycle, capped at three per app per hour while watchdog remains enabled. A failed launch is not retried until the process is observed running again; existing dependency and UAC protections still apply. Manual external closures can trigger watchdog just like crashes; pause watchdog before deliberately closing apps. Stop/restart commands and configuration edits automatically pause watchdog. It is also inactive during queues and dialogs.
+
+For UAC-sensitive applications such as ExitLag, leave watchdog disabled unless you deliberately want recovery requests; a new disappearance after a successful run can require another UAC approval.
+
+Lifecycle and watchdog events are recorded in the existing **Launch history...** viewer.
+
+## Introduced in 2.3: intelligent launch management
 
 Highlight an application and select **Launch policy...** (also available by right-clicking an application).
 
@@ -97,7 +158,7 @@ From PowerShell in the Program Starter directory:
 
 Only one group or profile selector may be supplied. `-CheckOnly` may be combined with a group or profile selector but not with `-RunMissing` or `-StartHidden`.
 
-If an instance is already running, commands are passed to that instance within your Windows user account/session. The existing queue is reused; no second launch engine is created. An already visible instance is not hidden by `-StartHidden`. Running the launcher without arguments opens the resident instance.
+If an instance is already running, commands are passed to that instance within your Windows user account/session. The existing queue is reused; no second launch engine is created. An already visible instance is not hidden by `-StartHidden`. Running either launcher without arguments now prompts to restart the resident instance. Choose No to open it instead.
 
 A successful command acknowledgement means the request was accepted, not that all applications have completed startup. Commands are rejected when a launch queue or modal dialog is already active (or can time out while a UAC prompt is open). Do not blindly retry a timed-out request: check the existing instance and launch log first. The sender waits up to 20 seconds, and stale requests are not executed.
 
@@ -140,12 +201,12 @@ It opens Program Starter in the tray; **it does not launch any profile automatic
 
 ### Import and export configuration
 
-- **Export configuration...** saves portable JSON containing application names, process paths, starter files, arguments, groups, profiles, order, delays, launch policies and the tray setting. It does not include view settings, launch logs or Windows login shortcuts.
-- **Import configuration...** validates a v1, v2 or v3 configuration, previews application/group/profile counts, and asks for confirmation before replacing the current list. Import is a replacement, not a merge.
+- **Export configuration...** saves portable JSON containing application names, process paths, starter files, arguments, groups, profiles, order, delays, launch policies, lifecycle policies and the tray setting. It does not include view settings, launch logs or Windows login shortcuts.
+- **Import configuration...** validates a v1, v2, v3 or v4 configuration, previews application/group/profile counts, and asks for confirmation before replacing the current list. Import is a replacement, not a merge.
 - A separate timestamped backup is created before import, in the normal configuration directory. The usual previous-revision backup is retained too.
 - Import never starts applications. Review executable paths and launch arguments after importing from another computer. Only import configurations you trust; exports may contain private paths or arguments.
 
-In v2.3, export uses schema 3. Imports from older versions receive the backward-compatible default launch policy.
+In v2.4, export uses schema 4. Imports from older versions receive backward-compatible default lifecycle policies (and launch policies if necessary).
 
 ## Introduced in 2.1
 
@@ -206,15 +267,20 @@ Before migration, a copy of the original configuration is saved as the appropria
 ```text
 %LOCALAPPDATA%\ProgramStarter\programs.json.v1.bak
 %LOCALAPPDATA%\ProgramStarter\programs.json.v2.bak
+%LOCALAPPDATA%\ProgramStarter\programs.json.v3.bak
 ```
 
 This original backup is not overwritten by later changes. The normal `programs.json.bak` stores the previous configuration revision.
 
-Schema 3 contains the programs, groups, ordered profiles, tray setting, and per-application launch policies. Changes are validated and written atomically. If the configuration cannot be loaded or is a newer unsupported version, the utility does not overwrite it.
+Schema 4 contains programs, groups, ordered profiles, tray setting, and per-application launch and lifecycle policies. Changes are validated and written atomically. If the configuration cannot be loaded or is a newer unsupported version, the utility does not overwrite it.
+
+### Returning to v2.3
+
+Fully exit v2.4, copy the current `programs.json` somewhere safe, then copy `programs.json.v3.bak` over `programs.json` before opening v2.3. Changes made after migration will not be present in the backup.
 
 ### Returning to v2.2
 
-Fully exit v2.3, copy the current `programs.json` somewhere safe, then copy `programs.json.v2.bak` over `programs.json` before opening v2.2. The backup is the pre-upgrade snapshot; subsequent changes will not be retained. If you upgraded directly from v1, there may be no v2 backup.
+Fully exit the current version, copy the current `programs.json` somewhere safe, then copy `programs.json.v2.bak` over `programs.json` before opening v2.2. The backup is the pre-upgrade snapshot; subsequent changes will not be retained. If you upgraded directly from v1, there may be no v2 backup.
 
 ### Returning to v1
 
@@ -235,7 +301,7 @@ Do not run two copies at a time. V2 prevents multiple copies in the same Windows
 
 ### PowerShell execution policy
 
-If Windows blocks the downloaded PowerShell files, inspect the scripts and unblock **all five `.ps1` files** via **Properties > Unblock**, if present.
+If Windows blocks the downloaded PowerShell files, inspect the scripts and unblock **all `.ps1` files** via **Properties > Unblock**, if present.
 
 Alternatively, in PowerShell opened in the extracted folder:
 
@@ -285,7 +351,7 @@ The sequence uses a responsive timer, shows countdown/progress, and can be cance
 
 Profiles run all their members irrespective of the selected group. Profile order/delay does not affect the ordinary checked or missing launches.
 
-No background restart, service, or Windows login task is installed.
+No Windows service or scheduled task is installed. The optional session watchdog can restart explicitly eligible applications if enabled; it is off by default.
 
 ## Moving existing programs
 
@@ -344,8 +410,10 @@ Windows may suppress tray notifications; launch errors remain available on reope
 
 Run `Test-ProgramStarter.cmd` to perform PowerShell syntax checks and configuration/detection regression tests on Windows.
 
-Tests cover migration, memberships, the UAC re-entry guard, view preferences, filtering, sorting, opt-in process metrics, CLI selection, portable configuration and simulated single-instance command dispatch, v2-to-v3 policy migration, dependency validation, opt-in window checks, bounded queue waits and no repeated launch on readiness timeout. They use a fresh temporary directory, simulated processes and no real application launches. They do not read or write your real configuration.
+Tests cover migration, memberships, the UAC re-entry guard, view preferences, filtering, sorting, opt-in process metrics, CLI selection, portable configuration and simulated single-instance command dispatch, v2/v3-to-v4 policy migration, dependency validation, opt-in window checks, bounded queue waits no repeated launch on readiness timeout, lifecycle protection, watchdog debounce and caps, restart acknowledgement and graceful-close queue simulation. They use a fresh temporary directory, simulated processes and no real application launches. They do not read or write your real configuration.
 
 For GUI testing, create temporary groups/profiles, add the same app to both, set different delays for each, run a profile with a missing test app, cancel a countdown, and check that the tray restoration works.
 
 For v2.3 GUI testing, configure a harmless test app as a prerequisite, try an unavailable readiness condition, run a profile and verify the dependent app is skipped on timeout. Then satisfy the condition and run again. Check the history, cancellation and UAC behaviour.
+
+For v2.4 GUI testing, use a harmless disposable test app with an exact executable path. Confirm normal close/restart, cancellation, a shared-profile stop skip, watchdog recovery and the duplicate-instance restart prompt. Test ExitLag only with watchdog off initially.

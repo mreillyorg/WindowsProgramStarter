@@ -1,4 +1,6 @@
 @echo off
 setlocal
-start "" powershell.exe -NoLogo -NoProfile -STA -ExecutionPolicy RemoteSigned -WindowStyle Hidden -File "%~dp0ProgramStarter.ps1" %*
+set "restartArg="
+if "%~1"=="" set "restartArg=-RestartIfRunning"
+start "" powershell.exe -NoLogo -NoProfile -STA -ExecutionPolicy RemoteSigned -WindowStyle Hidden -File "%~dp0ProgramStarter.ps1" %restartArg% %*
 exit /b
