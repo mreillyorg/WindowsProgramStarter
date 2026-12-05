@@ -7,7 +7,7 @@ function ConvertTo-MatchPath([string]$value) {
         return ([IO.Path]::GetFullPath($expanded)).TrimEnd('\')
     } catch { return '' }
 }
-function Get-ProcessSnapshot([string[]]$names, [switch]$AllPaths, [string[]]$pathNames) {
+function Get-ProcessSnapshot([string[]]$names, [switch]$AllPaths, [string[]]$pathNames, [switch]$IncludeUptime, [switch]$IncludeMemory) {
     foreach ($p in @(Get-SessionProcesses)) {
         try {
             $name = $p.ProcessName
@@ -17,7 +17,10 @@ function Get-ProcessSnapshot([string[]]$names, [switch]$AllPaths, [string[]]$pat
             if ($AllPaths -or $name -in $pathNames) {
                 try { $candidate = $p.Path; if ($candidate) { $path = ConvertTo-MatchPath $candidate } } catch {}
             }
-            [pscustomobject]@{ name = $name; path = [string]$path }
+            $startedAt = $null; $workingSet = $null
+            if ($IncludeUptime) { try { $startedAt = $p.StartTime } catch {} }
+            if ($IncludeMemory) { try { $workingSet = [long]$p.WorkingSet64 } catch {} }
+            [pscustomobject]@{ name = $name; path = [string]$path; start = $startedAt; memory = $workingSet }
         } catch {}
     }
 }

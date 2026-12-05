@@ -1,4 +1,4 @@
-# Program Starter 2.0.1
+# Program Starter 2.1
 
 **Requirements:** Windows 11 / Windows PowerShell 5.1 (included with Windows).
 
@@ -7,19 +7,65 @@
 1. Close the original Program Starter window completely.
 2. Extract the ZIP into a folder (e.g. `C:\Tools\ProgramStarter-v2`).
 
-   Alternatively, replace the old launcher and script with **all files** in the ZIP. The new `ProgramStarter.Core.ps1` file is required.
+   Alternatively, replace the old launcher and script with **all files** in the ZIP. The `ProgramStarter.Core.ps1` and `ProgramStarter.UI.ps1` files are required.
 3. Double-click `ProgramStarter.cmd`.
 4. Your original applications, filenames, launch commands, arguments, and working directories are retained. Migration happens on first startup. They initially appear under **All programs** and **Ungrouped**; no group or profile memberships are assumed.
 
-## Upgrade from 2.0
+## Upgrade from 2.0 or 2.0.1
 
-Close Program Starter completely (including the tray icon) and replace the files. Your existing v2 configuration remains compatible.
+Close Program Starter completely (including the tray icon) and replace the files. Your existing v2 configuration remains compatible. No new application configuration migration is required.
 
 ### UAC and slow-starting applications
 
 The launch queue is paused while a launch request is in progress. Pending status is reserved before invoking Windows, and the 60-second startup grace period begins when the request returns. Filename-only monitoring no longer reads executable paths. Monitoring does not restart closed apps.
 
 The local `launch.log` in the configuration folder records `REQUEST`, `RETURNED`, and `FAILED` events without starter paths or arguments. If multiple elevation prompts occur with only one request, examine whether the application or its starter is invoking elevation itself. Do not disable UAC.
+
+## What's new in 2.1
+
+This release focuses on interface and usability. The v2.0.1 launch queue, UAC re-entry guard, 60-second startup grace period, and launch logging are retained.
+
+### Application list
+
+- Application icons are extracted from a configured local monitored executable or starter file when possible. A generic icon is used if extraction fails.
+- Search matches application names, process filenames, monitored paths, starter paths, groups and profiles. Multiple space-separated search terms must all match.
+- The **Status** dropdown filters running, missing, starting or uncertain applications.
+- Click a column header to sort ascending; click again to reverse the order.
+- **Group by status** optionally groups the display into status categories.
+- Tickmarks persist across filters and sorting. The selected row is retained when possible.
+
+**Run checked (shown)** and **Run missing (shown)** apply only to applications visible under the current group, search and status filters. They retain configuration order. Launch profiles still use their own saved order, membership and delays. The tray's **Run missing (all groups)** ignores all main-window filters.
+
+### Optional columns and resource information
+
+Click **Columns...** to show or hide optional columns. Program and Status always remain visible. Drag column dividers to resize columns.
+
+| Column | Meaning |
+| --- | --- |
+| Uptime | Time since the oldest accessible matching process started. |
+| Memory (working set) | Sum of accessible matching processes' working sets, in MB. |
+
+Uptime and memory are **off by default**. When enabled, they are collected only while the main window is visible. A dash means unavailable. Values are estimates of the matching process instances, not the total resource usage of an application plus all its child processes.
+
+The launch queue does not collect metrics. Filename-only monitoring continues to avoid executable-path queries unless another configured path-specific entry requires the same filename.
+
+### Right-click actions
+
+Right-click an application to run it if missing, toggle its checkbox, edit it, change memberships, remove its configuration entry, or copy its configured starter/monitored path. Removal does not stop or uninstall the application. Launch and editing actions are protected while a queue is active.
+
+### Appearance and saved view preferences
+
+Choose **System**, **Light** or **Dark**. System uses the Windows application theme when starting Program Starter or when selected. Windows high-contrast settings take precedence. Native title bars, menus, column headers, scrollbars and some dialogs may retain Windows styling.
+
+The separate preferences file stores theme, column visibility and widths, sorting, status grouping, and window size/position/maximized state:
+
+```text
+%LOCALAPPDATA%\ProgramStarter\ui.json
+```
+
+View preferences are saved when changed, when hiding to the tray and when exiting (column resizing and window geometry are saved on hide/exit). If a saved window is on a disconnected monitor, it is repositioned within an available screen. **Reset view** restores the default theme, column visibility, widths and sorting; it does not reset applications or memberships.
+
+Search terms and active filters are intentionally not restored on restart.
 
 ## Configuration and backups
 
@@ -58,7 +104,7 @@ Do not run two copies at a time. V2 prevents multiple copies in the same Windows
 
 ### PowerShell execution policy
 
-If Windows blocks the downloaded PowerShell files, inspect the scripts and unblock **all three `.ps1` files** via **Properties > Unblock**, if present.
+If Windows blocks the downloaded PowerShell files, inspect the scripts and unblock **all four `.ps1` files** via **Properties > Unblock**, if present.
 
 Alternatively, in PowerShell opened in the extracted folder:
 
@@ -167,6 +213,6 @@ Windows may suppress tray notifications; launch errors remain available on reope
 
 Run `Test-ProgramStarter.cmd` to perform PowerShell syntax checks and configuration/detection regression tests on Windows.
 
-Tests use a fresh temporary directory, simulated processes and no real application launches. They do not read or write your real configuration.
+Tests cover migration, memberships, the UAC re-entry guard, view preference round-trips, filtering, sorting and opt-in process metrics. They use a fresh temporary directory, simulated processes and no real application launches. They do not read or write your real configuration.
 
 For GUI testing, create temporary groups/profiles, add the same app to both, set different delays for each, run a profile with a missing test app, cancel a countdown, and check that the tray restoration works.

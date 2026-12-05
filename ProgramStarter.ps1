@@ -1,6 +1,6 @@
 ﻿#requires -Version 5.1
 <#
-Program Starter v2.0.1 - Windows PowerShell 5.1 / Windows 11
+Program Starter v2.1 - Windows PowerShell 5.1 / Windows 11
 Run with Windows PowerShell in STA mode. No administrator rights required.
 #>
 [CmdletBinding()]
@@ -13,6 +13,14 @@ Add-Type -AssemblyName System.Drawing
 
 $script:ConfigDir = Join-Path $env:LOCALAPPDATA 'ProgramStarter'
 $script:ConfigPath = Join-Path $script:ConfigDir 'programs.json'
+$script:UiPath = Join-Path $script:ConfigDir 'ui.json'
+$script:RowsById = @{}
+$script:FailedIconPaths = @{}
+$script:IconResources = @()
+$script:Dark = $false
+$script:ApplyingColumns = $false
+$script:UiReadWarning = ''
+$script:LastWindowMaximized = $false
 $script:Programs = @()
 $script:Groups = @()
 $script:Profiles = @()
@@ -48,6 +56,7 @@ function Get-SessionProcesses {
 }
 # Configuration and detection logic is kept separate from the GUI for testing.
 . (Join-Path $PSScriptRoot 'ProgramStarter.Core.ps1')
+. (Join-Path $PSScriptRoot 'ProgramStarter.UI.ps1')
 
 function New-Button([string]$label, [scriptblock]$handler) {
     $button = New-Object System.Windows.Forms.Button
@@ -134,6 +143,7 @@ function Show-ProcessPicker {
     $layout.Controls.Add($bottom,0,3)
     try {
         & $scan
+        try { Set-ControlTheme $dialog $script:Dark } catch {}
         if ($dialog.ShowDialog($script:Form) -eq 'OK') { return $state.selected }
     } finally { $dialog.Dispose() }
 }
@@ -228,6 +238,7 @@ function Show-ProgramEditor($existing, $discovered) {
     $bottom.Controls.Add($cancel); $bottom.Controls.Add($save)
     $dialog.AcceptButton = $save; $dialog.CancelButton = $cancel
     try {
+        try { Set-ControlTheme $dialog $script:Dark } catch {}
         if ($dialog.ShowDialog($script:Form) -eq 'OK') { return $state.result }
     } finally { $dialog.Dispose() }
 }
@@ -299,63 +310,177 @@ function Get-SelectedProfile {
     $index = $script:ProfileCombo.SelectedIndex - 1
     if ($index -ge 0 -and $index -lt $script:Profiles.Count) { return $script:Profiles[$index] }
 }
-function Get-VisiblePrograms {
+function Get-GroupPrograms {
     $group = Get-SelectedGroup
-    if ($group) {
-        return @($script:Programs | Where-Object { $_.id -in $group.members })
-    }
+    if ($group) { return @($script:Programs | Where-Object { $_.id -in $group.members }) }
     if ($script:GroupCombo.SelectedIndex -eq 1) {
         $assigned = @($script:Groups | ForEach-Object { $_.members })
         return @($script:Programs | Where-Object { $_.id -notin $assigned })
     }
     return $script:Programs
 }
-function Update-Status {
+function Get-VisiblePrograms {
+    # Return in configuration order, NOT screen sorting order. Profile order
+    # is independent. The bulk launch actions cannot include filtered-out rows.
+    foreach ($p in @(Get-GroupPrograms)) {
+        $row = $script:RowsById[$p.id]
+        if ($row -and (Test-ViewMatch $row $script:SearchBox.Text ([string]$script:StatusCombo.SelectedItem))) { $p }
+    }
+}
+function Get-VisibleRows {
+    $rows = @(Get-VisiblePrograms | ForEach-Object { $script:RowsById[$_.id] })
+    return @(Get-OrderedRows $rows $script:Ui.sortKey $script:Ui.descending)
+}
+function Update-Status([switch]$ForceRebuild) {
     $snapshot = @()
     if ($script:Programs.Count) {
         $names = @($script:Programs | ForEach-Object { $_.process })
         $pathNames = @($script:Programs | Where-Object { $_.processPath } | ForEach-Object { $_.process })
-        $snapshot = @(Get-ProcessSnapshot -Names $names -PathNames $pathNames)
+        # Metrics are opt-in and never collected while the app is hidden.
+        $uptime = $script:Form.Visible -and $script:Ui.columns['uptime'].visible
+        $memory = $script:Form.Visible -and $script:Ui.columns['memory'].visible
+        $snapshot = @(Get-ProcessSnapshot -Names $names -PathNames $pathNames -IncludeUptime:$uptime -IncludeMemory:$memory)
     }
-    $counts = @{ 'Running' = 0; 'Starting' = 0; 'Not running' = 0; 'Path unknown' = 0; 'Invalid path' = 0 }
-    $statuses = @{}
+    $newRows = @{}
     foreach ($p in $script:Programs) {
+        $membership = Get-MembershipText $p
         $status = Get-ProgramStatus $p $snapshot
-        $statuses[$p.id] = $status
-        $counts[$status]++
-    }
-    foreach ($item in $script:List.Items) {
-        $status = $statuses[$item.Tag.id]
-        $item.SubItems[1].Text = $status
-        switch ($status) {
-            'Running' { $item.ForeColor = [Drawing.Color]::ForestGreen }
-            'Not running' { $item.ForeColor = [Drawing.Color]::Firebrick }
-            default { $item.ForeColor = [Drawing.Color]::DarkGoldenrod }
+        $metrics = Get-ProgramMetrics $p $snapshot
+        $newRows[$p.id] = [pscustomobject]@{
+            id=$p.id; program=$p; name=$p.name; status=$status
+            uptime=$metrics.uptime; memory=$metrics.memory
+            process=$p.process+'.exe'
+            path=$(if ($p.processPath) { $p.processPath } else { 'Filename only' })
+            starter=$p.starter; groups=$membership.groups; profiles=$membership.profiles
         }
     }
-    $script:Summary.Text = "$($script:List.Items.Count) shown / $($script:Programs.Count) configured | $($counts['Running']) running | $($counts['Not running']) missing | $($counts['Starting']) starting | $($counts['Path unknown'] + $counts['Invalid path']) uncertain"
-    $script:Tray.Text = "Program Starter: $($counts['Not running']) missing, $($counts['Running']) running"
+    $script:RowsById = $newRows
+    Sync-List -Force:$ForceRebuild
 }
-function Rebuild-List {
+function Set-ItemValues($item,$row) {
+    $item.Text = $row.name
+    $item.SubItems[1].Text = $row.status
+    $item.SubItems[2].Text = Format-Uptime $row.uptime
+    $item.SubItems[3].Text = $row.process
+    $item.SubItems[4].Text = $row.groups
+    $item.SubItems[5].Text = $row.profiles
+    $item.SubItems[6].Text = $row.path
+    $item.SubItems[7].Text = $row.starter
+    $item.SubItems[8].Text = Format-Memory $row.memory
+    $item.Tag = $row.program
+    $item.ForeColor = Get-StatusColor $row.status
+    if ($script:Ui.groupByStatus) {
+        $item.Group = $script:StatusGroups[$row.status]
+    }
+    $item.ToolTipText = "$($row.name)`nStatus: $($row.status)`nMonitored path: $($row.path)`nStarter: $($row.starter)"
+}
+function Sync-List([switch]$Force) {
+    if ($script:RebuildingList -or -not $script:List) { return }
+    $rows = @(Get-VisibleRows)
+    $currentIds = @($script:List.Items | ForEach-Object { $_.Tag.id })
+    $desiredIds = @($rows | ForEach-Object { $_.id })
+    $recreate = $Force -or (($currentIds -join '|') -cne ($desiredIds -join '|'))
+    $selectedId = if ($script:List.SelectedItems.Count) { $script:List.SelectedItems[0].Tag.id } else { '' }
+    $topId = ''
+    try { if ($script:List.TopItem) { $topId = $script:List.TopItem.Tag.id } } catch {}
     $script:RebuildingList = $true
     $script:List.BeginUpdate()
     try {
-        $script:List.Items.Clear()
-        foreach ($p in @(Get-VisiblePrograms)) {
-            $item = New-Object Windows.Forms.ListViewItem($p.name)
-            [void]$item.SubItems.Add('Checking...')
-            [void]$item.SubItems.Add($p.process + '.exe')
-            [void]$item.SubItems.Add($(if ($p.processPath) { $p.processPath } else { 'Filename only' }))
-            [void]$item.SubItems.Add((@($script:Groups | Where-Object { $p.id -in $_.members } | ForEach-Object { $_.name }) -join ', '))
-            [void]$item.SubItems.Add((@($script:Profiles | Where-Object { $p.id -in @($_.steps | ForEach-Object { $_.programId }) } | ForEach-Object { $_.name }) -join ', '))
-            [void]$item.SubItems.Add($p.starter)
-            $item.Tag = $p
-            $item.ToolTipText = "$($p.name)`nStatus: see list`nMonitored path: $($p.processPath)`nStarter: $($p.starter)"
-            [void]$script:List.Items.Add($item)
-            $item.Checked = $script:CheckedIds.ContainsKey($p.id)
+        if ($recreate) {
+            $script:List.Items.Clear()
+            foreach ($row in $rows) {
+                $item = New-Object Windows.Forms.ListViewItem($row.name)
+                for ($i=1; $i -lt $script:List.Columns.Count; $i++) { [void]$item.SubItems.Add('') }
+                $item.ImageKey = Get-AppIconKey $row.program
+                Set-ItemValues $item $row
+                [void]$script:List.Items.Add($item)
+                $item.Checked = $script:CheckedIds.ContainsKey($row.id)
+                if ($row.id -eq $selectedId) { $item.Selected = $true; $item.Focused = $true }
+            }
+            if ($topId) {
+                try {
+                    $top = $script:List.Items | Where-Object { $_.Tag.id -eq $topId } | Select-Object -First 1
+                    if ($top) { $script:List.TopItem = $top }
+                } catch {}
+            }
+        } else {
+            for ($i=0; $i -lt $rows.Count; $i++) { Set-ItemValues $script:List.Items[$i] $rows[$i] }
         }
     } finally { $script:List.EndUpdate(); $script:RebuildingList = $false }
-    Update-Status
+    Update-ViewSummary
+}
+function Update-ViewSummary {
+    if (-not $script:Summary -or -not $script:Tray -or -not $script:List) { return }
+    $counts = @{ 'Running'=0; 'Starting'=0; 'Not running'=0; 'Path unknown'=0; 'Invalid path'=0 }
+    foreach ($row in $script:RowsById.Values) { $counts[$row.status]++ }
+    $checkedShown = @($script:List.Items | Where-Object { $script:CheckedIds.ContainsKey($_.Tag.id) }).Count
+    $script:Summary.Text = "$($script:List.Items.Count) shown / $($script:Programs.Count) configured | $checkedShown checked (shown) | $($counts['Running']) running | $($counts['Not running']) missing | $($counts['Starting']) starting | $($counts['Path unknown'] + $counts['Invalid path']) uncertain"
+    $script:Tray.Text = "Program Starter: $($counts['Not running']) missing, $($counts['Running']) running"
+}
+function Rebuild-List { Update-Status -ForceRebuild }
+function Apply-Columns {
+    $script:ApplyingColumns = $true
+    try {
+        for ($i=0; $i -lt $script:ColumnDefinitions.Count; $i++) {
+            $d = $script:ColumnDefinitions[$i]
+            $pref = $script:Ui.columns[$d.key]
+            $script:List.Columns[$i].Width = if ($pref.visible) { $pref.width } else { 0 }
+            $arrow = if ($script:Ui.sortKey -eq $d.key) { if ($script:Ui.descending) { ' ▼' } else { ' ▲' } } else { '' }
+            $script:List.Columns[$i].Text = $d.title + $arrow
+        }
+    } finally { $script:ApplyingColumns = $false }
+}
+function Show-ColumnEditor {
+    $dialog = New-Object Windows.Forms.Form
+    $dialog.Text = 'Visible columns'
+    $dialog.Size = New-Object Drawing.Size(450,450)
+    $dialog.MinimumSize = New-Object Drawing.Size(400,400)
+    $dialog.StartPosition = 'CenterParent'; $dialog.Font = $script:Form.Font
+    $layout = New-Object Windows.Forms.TableLayoutPanel
+    $layout.Dock = 'Fill'; $layout.Padding = New-Object Windows.Forms.Padding(12)
+    $layout.ColumnCount=1; $layout.RowCount=3
+    [void]$layout.RowStyles.Add((New-Object Windows.Forms.RowStyle('AutoSize')))
+    [void]$layout.RowStyles.Add((New-Object Windows.Forms.RowStyle('Percent',100)))
+    [void]$layout.RowStyles.Add((New-Object Windows.Forms.RowStyle('AutoSize')))
+    $dialog.Controls.Add($layout)
+    $layout.Controls.Add((New-Label "Choose which columns to show.`nProgram and Status are always visible."),0,0)
+    $list = New-Object Windows.Forms.CheckedListBox
+    $list.Dock='Fill'; $list.CheckOnClick=$true
+    foreach ($d in $script:ColumnDefinitions) { [void]$list.Items.Add($d.title,[bool]$script:Ui.columns[$d.key].visible) }
+    $list.Add_ItemCheck({
+        param($sender,$e)
+        if ($e.Index -in @(0,1)) { $e.NewValue = 'Checked' }
+    })
+    $layout.Controls.Add($list,0,1)
+    $bottom = New-Flow
+    $save = New-Button 'Apply' { $dialog.DialogResult='OK'; $dialog.Close() }
+    $cancel = New-Button 'Cancel' { $dialog.DialogResult='Cancel'; $dialog.Close() }
+    $bottom.Controls.Add($save); $bottom.Controls.Add($cancel)
+    $dialog.AcceptButton=$save; $dialog.CancelButton=$cancel
+    $layout.Controls.Add($bottom,0,2)
+    $script:DialogOpen = $true
+    try {
+        try { Set-ControlTheme $dialog $script:Dark } catch {}
+        if ($dialog.ShowDialog($script:Form) -eq 'OK') {
+            for ($i=0; $i -lt $script:ColumnDefinitions.Count; $i++) {
+                $script:Ui.columns[$script:ColumnDefinitions[$i].key].visible = $list.GetItemChecked($i)
+            }
+            if (-not $script:Ui.columns[$script:Ui.sortKey].visible) { $script:Ui.sortKey='name'; $script:Ui.descending=$false }
+            Apply-Columns
+            Update-Status
+            Save-UiPreferences
+        }
+    } finally { $script:DialogOpen=$false; $dialog.Dispose() }
+}
+function Reset-ViewPreferences {
+    $script:Ui = New-UiPreferences
+    $script:ThemeCombo.SelectedItem = $script:Ui.theme
+    $script:GroupStatusCheck.Checked = $false
+    $script:List.ShowGroups = $false
+    Apply-Theme
+    Apply-Columns
+    Update-Status -ForceRebuild
+    Save-UiPreferences
 }
 function Refresh-Filters([string]$groupId,[string]$profileId,[bool]$ungrouped) {
     $script:RefreshingFilters = $true
@@ -523,7 +648,8 @@ function Show-CollectionEditor($existing,[bool]$isProfile) {
     $bottom.Controls.Add($cancel); $bottom.Controls.Add($save)
     $dialog.AcceptButton = $save; $dialog.CancelButton = $cancel
     $layout.Controls.Add($bottom,0,4)
-    try { if ($dialog.ShowDialog($script:Form) -eq 'OK') { return $state.result } }
+    try { try { Set-ControlTheme $dialog $script:Dark } catch {}
+        if ($dialog.ShowDialog($script:Form) -eq 'OK') { return $state.result } }
     finally { $dialog.Dispose() }
 }
 function Show-MembershipEditor($program) {
@@ -582,7 +708,8 @@ function Show-MembershipEditor($program) {
     $bottom.Controls.Add($cancel); $bottom.Controls.Add($save)
     $dialog.AcceptButton = $save; $dialog.CancelButton = $cancel
     $layout.Controls.Add($bottom,0,3); $layout.SetColumnSpan($bottom,2)
-    try { if ($dialog.ShowDialog($script:Form) -eq 'OK') { return $state.result } }
+    try { try { Set-ControlTheme $dialog $script:Dark } catch {}
+        if ($dialog.ShowDialog($script:Form) -eq 'OK') { return $state.result } }
     finally { $dialog.Dispose() }
 }
 function Edit-Collection([bool]$isProfile,[bool]$isNew) {
@@ -719,7 +846,7 @@ function Invoke-StartPrograms([bool]$checkedOnly,[bool]$allGroups = $false) {
     $steps = foreach ($p in $programs) {
         if (-not $checkedOnly -or $script:CheckedIds.ContainsKey($p.id)) { [pscustomobject]@{ program = $p; delaySeconds = 0 } }
     }
-    $label = if ($checkedOnly) { 'Checked programs (current group)' } elseif ($allGroups) { 'All configured programs' } else { 'Missing programs (current group)' }
+    $label = if ($checkedOnly) { 'Checked programs (shown)' } elseif ($allGroups) { 'All configured programs' } else { 'Missing programs (shown)' }
     Begin-Queue @($steps) $label
 }
 function Invoke-Profile($launchProfile) {
@@ -733,9 +860,12 @@ function Invoke-Profile($launchProfile) {
 }
 function Show-MainWindow {
     if ($script:DialogOpen) { return }
-    $script:Form.WindowState = 'Normal'
+    if ($script:Form.WindowState -eq 'Minimized') {
+        $script:Form.WindowState = if ($script:LastWindowMaximized) { 'Maximized' } else { 'Normal' }
+    }
     if (-not $script:Form.Visible) { $script:Form.Show() }
     $script:Form.Activate()
+    if (-not $script:QueueTickActive) { Update-Status }
     if ($script:LastQueueErrors) {
         $errors = $script:LastQueueErrors
         $script:LastQueueErrors = $null
@@ -743,6 +873,8 @@ function Show-MainWindow {
     }
 }
 function Hide-MainWindow {
+    Capture-WindowPreferences
+    Save-UiPreferences
     $script:Form.Hide()
     $script:Tray.ShowBalloonTip(2500,'Program Starter','Still monitoring in the system tray. Double-click the tray icon to reopen.','Info')
 }
@@ -764,6 +896,7 @@ function Update-TrayProfiles {
         $empty.Enabled = $false
         [void]$script:TrayProfiles.DropDownItems.Add($empty)
     }
+    try { Set-MenuTheme $script:TrayProfiles.DropDown $script:Dark } catch {}
 }
 
 $script:Migrated = $false
@@ -790,27 +923,30 @@ try {
     exit 1
 }
 
+$script:Ui = Read-UiPreferences
+$script:ColumnDefinitions = @(Get-ColumnDefinitions)
 $script:Form = New-Object Windows.Forms.Form
-$script:Form.Text = 'Program Starter 2.0.1'
-$script:Form.Size = New-Object Drawing.Size(1210,710)
-$script:Form.MinimumSize = New-Object Drawing.Size(790,555)
+$script:Form.Text = 'Program Starter 2.1'
+$script:Form.Size = New-Object Drawing.Size(1240,780)
+$script:Form.MinimumSize = New-Object Drawing.Size(790,620)
 $script:Form.StartPosition = 'CenterScreen'
 $script:Form.Font = New-Object Drawing.Font('Segoe UI',10)
 $script:Form.AutoScaleMode = 'Dpi'
 $script:Form.Icon = [Drawing.SystemIcons]::Application
+Restore-WindowPreferences
 
 $main = New-Object Windows.Forms.TableLayoutPanel
 $main.Dock = 'Fill'; $main.Padding = New-Object Windows.Forms.Padding(12)
-$main.ColumnCount = 1; $main.RowCount = 9
-foreach ($style in @('AutoSize','AutoSize','AutoSize','AutoSize','AutoSize','Percent','AutoSize','AutoSize','AutoSize')) {
+$main.ColumnCount = 1; $main.RowCount = 11
+foreach ($style in @('AutoSize','AutoSize','AutoSize','AutoSize','AutoSize','AutoSize','AutoSize','Percent','AutoSize','AutoSize','AutoSize')) {
     if ($style -eq 'Percent') { [void]$main.RowStyles.Add((New-Object Windows.Forms.RowStyle('Percent',100))) }
     else { [void]$main.RowStyles.Add((New-Object Windows.Forms.RowStyle('AutoSize'))) }
 }
 $script:Form.Controls.Add($main)
-$title = New-Label 'Program Starter 2.0.1'
+$title = New-Label 'Program Starter 2.1'
 $title.Font = New-Object Drawing.Font('Segoe UI',18,[Drawing.FontStyle]::Bold)
 $main.Controls.Add($title,0,0)
-$main.Controls.Add((New-Label 'Groups filter the application list; launch profiles run their own ordered list, regardless of the group filter.'),0,1)
+$main.Controls.Add((New-Label 'Groups, search and status filter the list. Launch profiles always use their own order and membership.'),0,1)
 
 $groupPanel = New-Flow
 $groupPanel.Controls.Add((New-Label 'Program group:'))
@@ -832,40 +968,116 @@ $profilePanel.Controls.Add((New-Button 'Edit profile...' { Edit-Collection $true
 $profilePanel.Controls.Add((New-Button 'Delete profile' { Remove-Collection $true }))
 $main.Controls.Add($profilePanel,0,3)
 
+$filterPanel = New-Flow
+$filterPanel.Controls.Add((New-Label 'Search:'))
+$script:SearchBox = New-Object Windows.Forms.TextBox
+$script:SearchBox.Width = 260
+$filterPanel.Controls.Add($script:SearchBox)
+$filterPanel.Controls.Add((New-Button 'Clear' { $script:SearchBox.Clear(); $script:StatusCombo.SelectedIndex=0 }))
+$filterPanel.Controls.Add((New-Label 'Status:'))
+$script:StatusCombo = New-Combo
+$script:StatusCombo.Width = 145
+foreach ($status in @('All statuses','Running','Not running','Starting','Uncertain')) { [void]$script:StatusCombo.Items.Add($status) }
+$script:StatusCombo.SelectedIndex=0
+$filterPanel.Controls.Add($script:StatusCombo)
+$main.Controls.Add($filterPanel,0,4)
+
+$viewPanel = New-Flow
+$viewPanel.Controls.Add((New-Label 'Appearance:'))
+$script:ThemeCombo = New-Combo; $script:ThemeCombo.Width=115
+foreach ($theme in @('System','Light','Dark')) { [void]$script:ThemeCombo.Items.Add($theme) }
+$script:ThemeCombo.SelectedItem=$script:Ui.theme
+$viewPanel.Controls.Add($script:ThemeCombo)
+$script:GroupStatusCheck = New-Object Windows.Forms.CheckBox
+$script:GroupStatusCheck.Text='Group by status'
+$script:GroupStatusCheck.AutoSize=$true
+$script:GroupStatusCheck.Checked=$script:Ui.groupByStatus
+$script:GroupStatusCheck.Padding=New-Object Windows.Forms.Padding(4,7,4,4)
+$viewPanel.Controls.Add($script:GroupStatusCheck)
+$viewPanel.Controls.Add((New-Button 'Columns...' { Show-ColumnEditor }))
+$viewPanel.Controls.Add((New-Button 'Reset view' { Reset-ViewPreferences }))
+$main.Controls.Add($viewPanel,0,5)
+
 $actions = New-Flow
 $script:RunCheckedButton = New-Button 'Run checked (shown)' { Invoke-StartPrograms $true }
 $script:RunAllButton = New-Button 'Run missing (shown)' { Invoke-StartPrograms $false }
 $actions.Controls.Add($script:RunCheckedButton)
 $actions.Controls.Add($script:RunAllButton)
 $actions.Controls.Add((New-Button 'Tick missing' {
-    Update-Status
+    if (-not $script:QueueTickActive) { Update-Status }
     foreach ($item in $script:List.Items) { $item.Checked = ($item.SubItems[1].Text -eq 'Not running') }
 }))
 $actions.Controls.Add((New-Button 'Untick all shown' { foreach ($item in $script:List.Items) { $item.Checked = $false } }))
-$actions.Controls.Add((New-Button 'Refresh' { Update-Status }))
+$actions.Controls.Add((New-Button 'Refresh' { if (-not $script:QueueTickActive) { Update-Status } }))
 $script:CancelButton = New-Button 'Cancel launch queue' { Request-CancelQueue }
 $script:CancelButton.Enabled = $false
 $actions.Controls.Add($script:CancelButton)
-$main.Controls.Add($actions,0,4)
+$main.Controls.Add($actions,0,6)
 
 $script:List = New-ListView
 $script:List.CheckBoxes = $true
 $script:List.ShowItemToolTips = $true
-[void]$script:List.Columns.Add('Program',195)
-[void]$script:List.Columns.Add('Status',110)
-[void]$script:List.Columns.Add('Process filename',155)
-[void]$script:List.Columns.Add('Monitored EXE path',225)
-[void]$script:List.Columns.Add('Groups',160)
-[void]$script:List.Columns.Add('Profiles',160)
-[void]$script:List.Columns.Add('Starter file',320)
+$script:ImageList = New-Object Windows.Forms.ImageList
+$script:ImageList.ColorDepth = 'Depth32Bit'
+$script:ImageList.ImageSize = New-Object Drawing.Size(20,20)
+$null = $script:ImageList.Handle
+$script:ImageList.Images.Add('default',[Drawing.SystemIcons]::Application)
+$script:List.SmallImageList = $script:ImageList
+foreach ($d in $script:ColumnDefinitions) { [void]$script:List.Columns.Add($d.title,$d.width) }
+$script:StatusGroups = @{}
+foreach ($status in @('Running','Starting','Not running','Path unknown','Invalid path')) {
+    $group = New-Object Windows.Forms.ListViewGroup($status)
+    [void]$script:List.Groups.Add($group)
+    $script:StatusGroups[$status] = $group
+}
+$script:List.ShowGroups = $script:Ui.groupByStatus
+Apply-Columns
+$script:List.Add_ColumnClick({
+    param($sender,$e)
+    $key=$script:ColumnDefinitions[$e.Column].key
+    if ($script:Ui.sortKey -eq $key) { $script:Ui.descending = -not $script:Ui.descending }
+    else { $script:Ui.sortKey=$key; $script:Ui.descending=$false }
+    Apply-Columns
+    Sync-List
+    Save-UiPreferences
+})
+$script:List.Add_ColumnWidthChanging({
+    param($sender,$e)
+    if ($script:ApplyingColumns) { return }
+    $pref=$script:Ui.columns[$script:ColumnDefinitions[$e.ColumnIndex].key]
+    if (-not $pref.visible) { $e.NewWidth=0; $e.Cancel=$true }
+    elseif ($e.NewWidth -lt 45) { $e.NewWidth=45; $e.Cancel=$true }
+    elseif ($e.NewWidth -gt 3000) { $e.NewWidth=3000; $e.Cancel=$true }
+})
+$script:List.Add_ColumnWidthChanged({
+    param($sender,$e)
+    if ($script:ApplyingColumns) { return }
+    $pref=$script:Ui.columns[$script:ColumnDefinitions[$e.ColumnIndex].key]
+    if ($pref.visible) { $pref.width=[Math]::Max(45,$script:List.Columns[$e.ColumnIndex].Width) }
+})
 $script:List.Add_ItemChecked({
     param($sender,$e)
     if ($script:RebuildingList -or -not $e.Item.Tag) { return }
     if ($e.Item.Checked) { $script:CheckedIds[$e.Item.Tag.id] = $true }
     else { $script:CheckedIds.Remove($e.Item.Tag.id) }
+    Update-ViewSummary
 })
-$main.Controls.Add($script:List,0,5)
-$script:GroupCombo.Add_SelectedIndexChanged({ if (-not $script:RefreshingFilters) { Rebuild-List } })
+$main.Controls.Add($script:List,0,7)
+$script:GroupCombo.Add_SelectedIndexChanged({ if (-not $script:RefreshingFilters) { Sync-List } })
+$script:SearchBox.Add_TextChanged({ Sync-List })
+$script:StatusCombo.Add_SelectedIndexChanged({ Sync-List })
+$script:ThemeCombo.Add_SelectedIndexChanged({
+    $script:Ui.theme=[string]$script:ThemeCombo.SelectedItem
+    Apply-Theme
+    Sync-List
+    Save-UiPreferences
+})
+$script:GroupStatusCheck.Add_CheckedChanged({
+    $script:Ui.groupByStatus=$script:GroupStatusCheck.Checked
+    $script:List.ShowGroups=$script:Ui.groupByStatus
+    Sync-List -Force
+    Save-UiPreferences
+})
 
 $configuration = New-Flow
 $configuration.Controls.Add((New-Button 'Add manually...' {
@@ -894,9 +1106,10 @@ $edit = {
         }
     } finally { $script:DialogOpen = $false }
 }
-$configuration.Controls.Add((New-Button 'Edit selected...' $edit))
+$script:EditProgramButton = New-Button 'Edit selected...' $edit
+$configuration.Controls.Add($script:EditProgramButton)
 $script:List.Add_DoubleClick($edit)
-$configuration.Controls.Add((New-Button 'Memberships...' {
+$script:MembershipButton = New-Button 'Memberships...' {
     $old = Get-SelectedProgram
     if ($old) {
         $script:DialogOpen = $true
@@ -905,8 +1118,9 @@ $configuration.Controls.Add((New-Button 'Memberships...' {
             if ($new) { [void](Commit-Config $script:Programs $new.groups $new.profiles $script:TrayMode) }
         } finally { $script:DialogOpen = $false }
     }
-}))
-$configuration.Controls.Add((New-Button 'Remove selected' {
+}
+$configuration.Controls.Add($script:MembershipButton)
+$script:RemoveProgramButton = New-Button 'Remove selected' {
     $old = Get-SelectedProgram
     if ($old) {
         $script:DialogOpen = $true
@@ -916,12 +1130,62 @@ $configuration.Controls.Add((New-Button 'Remove selected' {
             }
         } finally { $script:DialogOpen = $false }
     }
-}))
+}
+$configuration.Controls.Add($script:RemoveProgramButton)
 $configuration.Controls.Add((New-Button 'Open config folder' {
     try { [void][IO.Directory]::CreateDirectory($script:ConfigDir); Start-Process explorer.exe -ArgumentList ('"' + $script:ConfigDir + '"') }
     catch { Show-Error $_.Exception.Message }
 }))
-$main.Controls.Add($configuration,0,6)
+$main.Controls.Add($configuration,0,8)
+
+$script:RowMenu = New-Object Windows.Forms.ContextMenuStrip
+$runRow = New-Object Windows.Forms.ToolStripMenuItem('Run selected (if missing)')
+$runRow.Add_Click({
+    if ($script:Busy -or $script:DialogOpen -or $script:List.SelectedItems.Count -ne 1) { return }
+    $p = $script:List.SelectedItems[0].Tag
+    Begin-Queue @([pscustomobject]@{ program=$p; delaySeconds=0 }) $p.name
+})
+$tickRow = New-Object Windows.Forms.ToolStripMenuItem('Toggle checkbox')
+$tickRow.Add_Click({ if ($script:List.SelectedItems.Count -eq 1) { $r=$script:List.SelectedItems[0]; $r.Checked = -not $r.Checked } })
+$editRow = New-Object Windows.Forms.ToolStripMenuItem('Edit application...')
+$editRow.Add_Click({ if (-not $script:Busy) { $script:EditProgramButton.PerformClick() } })
+$membershipRow = New-Object Windows.Forms.ToolStripMenuItem('Memberships...')
+$membershipRow.Add_Click({ if (-not $script:Busy) { $script:MembershipButton.PerformClick() } })
+$removeRow = New-Object Windows.Forms.ToolStripMenuItem('Remove application...')
+$removeRow.Add_Click({ if (-not $script:Busy) { $script:RemoveProgramButton.PerformClick() } })
+$copyStarter = New-Object Windows.Forms.ToolStripMenuItem('Copy starter path')
+$copyStarter.Add_Click({
+    if ($script:List.SelectedItems.Count -eq 1) {
+        try { [Windows.Forms.Clipboard]::SetText([string]$script:List.SelectedItems[0].Tag.starter) } catch { Show-Error $_.Exception.Message }
+    }
+})
+$copyMonitor = New-Object Windows.Forms.ToolStripMenuItem('Copy monitored path')
+$copyMonitor.Add_Click({
+    if ($script:List.SelectedItems.Count -eq 1) {
+        $path=[string]$script:List.SelectedItems[0].Tag.processPath
+        if ($path) { try { [Windows.Forms.Clipboard]::SetText($path) } catch { Show-Error $_.Exception.Message } }
+    }
+})
+foreach ($item in @($runRow,$tickRow,(New-Object Windows.Forms.ToolStripSeparator),$editRow,$membershipRow,$removeRow,(New-Object Windows.Forms.ToolStripSeparator),$copyStarter,$copyMonitor)) {
+    [void]$script:RowMenu.Items.Add($item)
+}
+$script:List.ContextMenuStrip=$script:RowMenu
+$script:List.Add_MouseDown({
+    param($sender,$e)
+    if ($e.Button -eq 'Right') {
+        $hit=$script:List.GetItemAt($e.X,$e.Y)
+        foreach ($selected in @($script:List.SelectedItems)) { $selected.Selected=$false }
+        if ($hit) { $hit.Selected=$true; $hit.Focused=$true }
+    }
+})
+$script:RowMenu.Add_Opening({
+    param($sender,$e)
+    if ($script:List.SelectedItems.Count -ne 1) { $e.Cancel=$true; return }
+    $row=$script:List.SelectedItems[0]
+    $runRow.Enabled=(-not $script:Busy -and $row.SubItems[1].Text -eq 'Not running')
+    foreach ($item in @($editRow,$membershipRow,$removeRow)) { $item.Enabled=-not $script:Busy }
+    $copyMonitor.Enabled=[bool]$row.Tag.processPath
+})
 
 $trayPanel = New-Flow
 $script:TrayCheck = New-Object Windows.Forms.CheckBox
@@ -938,14 +1202,14 @@ $script:TrayCheck.Add_CheckedChanged({
         try { $script:TrayCheck.Checked = $script:TrayMode } finally { $script:RefreshingFilters = $false }
     }
 })
-$main.Controls.Add($trayPanel,0,7)
+$main.Controls.Add($trayPanel,0,9)
 
 $footer = New-Flow
 $footer.FlowDirection = 'TopDown'; $footer.WrapContents = $false
 $script:Summary = New-Label ''
 $script:Message = New-Label 'Ready. Select a group, tick applications or create and run a launch profile.'
 $footer.Controls.Add($script:Summary); $footer.Controls.Add($script:Message)
-$main.Controls.Add($footer,0,8)
+$main.Controls.Add($footer,0,10)
 
 # Tray icon is available even when the optional minimize/close behaviour is disabled.
 $script:Tray = New-Object Windows.Forms.NotifyIcon
@@ -968,8 +1232,9 @@ foreach ($item in @($openItem,$script:TrayRunAll,$script:TrayProfiles,$script:Tr
 $script:Tray.ContextMenuStrip = $script:TrayMenu
 $script:Tray.Add_DoubleClick({ Show-MainWindow })
 $script:Tray.Visible = $true
+Apply-Theme
 
-$script:EditPanels = @($groupPanel,$profilePanel,$configuration,$script:TrayCheck)
+$script:EditPanels = @($groupPanel,$profilePanel,$configuration,$script:TrayCheck,$viewPanel)
 $script:QueueTimer = New-Object Windows.Forms.Timer
 $script:QueueTimer.Interval = 250
 $script:QueueTimer.Add_Tick({
@@ -986,8 +1251,10 @@ $script:Form.Add_Shown({
     Refresh-Filters '' '' $false
     $timer.Start()
     if ($script:Migrated) { $script:Message.Text = 'Migrated v1 configuration. Original saved as programs.json.v1.bak.' }
+    elseif ($script:UiReadWarning) { $script:Message.Text = $script:UiReadWarning }
 })
 $script:Form.Add_Resize({
+    if ($script:Form.WindowState -ne 'Minimized') { $script:LastWindowMaximized = ($script:Form.WindowState -eq 'Maximized') }
     if ($script:TrayMode -and $script:Form.WindowState -eq 'Minimized') { Hide-MainWindow }
 })
 $script:Form.Add_FormClosing({
@@ -1008,12 +1275,15 @@ $script:Form.Add_FormClosing({
             return
         }
     }
+    Capture-WindowPreferences
+    Save-UiPreferences
     $timer.Stop(); $script:QueueTimer.Stop(); $script:Tray.Visible = $false
 })
 # Application.Run preserves the message loop when the main form is hidden.
 try { [Windows.Forms.Application]::Run($script:Form) }
 finally {
     $timer.Dispose(); $script:QueueTimer.Dispose()
-    $script:Tray.Visible = $false; $script:Tray.Dispose(); $script:TrayMenu.Dispose(); $script:Form.Dispose()
+    $script:Tray.Visible = $false; $script:Tray.Dispose(); $script:TrayMenu.Dispose(); $script:RowMenu.Dispose(); $script:Form.Dispose(); $script:ImageList.Dispose()
+    foreach ($ico in $script:IconResources) { $ico.Dispose() }
     $script:Mutex.ReleaseMutex(); $script:Mutex.Dispose()
 }

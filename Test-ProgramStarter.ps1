@@ -9,6 +9,7 @@ function Normalize-ProcessName([string]$name) {
 }
 function Expand-PathValue([string]$value) { return [Environment]::ExpandEnvironmentVariables($value.Trim()) }
 . (Join-Path $PSScriptRoot 'ProgramStarter.Core.ps1')
+. (Join-Path $PSScriptRoot 'ProgramStarter.UI.ps1')
 $script:Pending = @{}
 $script:ConfigDir = Join-Path ([IO.Path]::GetTempPath()) ('ProgramStarter-test-' + [guid]::NewGuid())
 $script:ConfigPath = Join-Path $script:ConfigDir 'programs.json'
@@ -25,7 +26,7 @@ function Assert-Rejected([scriptblock]$action,[string]$description) {
     Assert-Equal $rejected $true $description
 }
 try {
-    foreach ($file in @('ProgramStarter.ps1','ProgramStarter.Core.ps1','Test-ProgramStarter.ps1')) {
+    foreach ($file in @('ProgramStarter.ps1','ProgramStarter.Core.ps1','ProgramStarter.UI.ps1','Test-ProgramStarter.ps1')) {
         $tokens = $null; $errors = $null
         [void][System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot $file),[ref]$tokens,[ref]$errors)
         Assert-Equal $errors.Count 0 "PowerShell syntax: $file"
@@ -142,6 +143,75 @@ try {
     Assert-Equal $snapshot[0].path 'C:\A\demo.exe' 'Path-based snapshot preserves executable path'
     $snapshot = @(Get-ProcessSnapshot -AllPaths)
     Assert-Equal $script:PathReads 2 'Discovery reads executable path'
+
+    # UI settings are separate from the application's v2 config file.
+    $script:UiPath = Join-Path $script:ConfigDir 'ui.json'
+    $script:Ui = New-UiPreferences
+    Assert-Equal $script:Ui.columns['uptime'].visible $false 'Uptime inspection opt-in'
+    Assert-Equal $script:Ui.columns['memory'].visible $false 'Memory inspection opt-in'
+    $script:Ui.theme='Dark'
+    $script:Ui.columns['process'].width=222
+    $script:Ui.columns['memory'].visible=$true
+    $script:Ui.sortKey='memory'
+    $script:Ui.descending=$true
+    $script:Ui.groupByStatus=$true
+    $script:Ui.window=@{ x=20;y=40;width=900;height=650;maximized=$true }
+    $originalConfig=[IO.File]::ReadAllText($script:ConfigPath)
+    Save-UiPreferences
+    $restored = Read-UiPreferences
+    Assert-Equal $restored.theme 'Dark' 'Theme preference persisted'
+    Assert-Equal $restored.columns['process'].width 222 'Column width persisted'
+    Assert-Equal $restored.columns['memory'].visible $true 'Column visibility persisted'
+    Assert-Equal $restored.sortKey 'memory' 'Sort column persisted'
+    Assert-Equal $restored.descending $true 'Sort direction persisted'
+    Assert-Equal $restored.groupByStatus $true 'Status grouping persisted'
+    Assert-Equal $restored.window.width 900 'Window size persisted'
+    Assert-Equal $restored.window.maximized $true 'Maximized state persisted'
+    Assert-Equal ([IO.File]::ReadAllText($script:ConfigPath)) $originalConfig 'UI settings do not rewrite program configuration'
+    $bad = ConvertTo-UiPreferences ([pscustomobject]@{
+        version=1;theme='Unknown';sortKey='path';columns=@{
+            name=@{visible=$false;width=-1};status=@{visible=$false;width=99999};path=@{visible=$false;width=100}
+        }
+    })
+    Assert-Equal $bad.theme 'System' 'Invalid theme falls back'
+    Assert-Equal $bad.columns['name'].visible $true 'Program column remains visible'
+    Assert-Equal $bad.columns['status'].visible $true 'Status column remains visible'
+    Assert-Equal $bad.columns['status'].width 110 'Invalid column width falls back'
+    Assert-Equal $bad.sortKey 'name' 'Hidden sort column falls back'
+
+    $rowA = [pscustomobject]@{ id='a';name='Zulu';status='Running';process='demo.exe';path='C:\A\demo.exe';starter='C:\A\start.cmd';groups='Work';profiles='Morning';uptime=100;memory=200 }
+    $rowB = [pscustomobject]@{ id='b';name='Alpha';status='Not running';process='other.exe';path='Filename only';starter='C:\B\start.cmd';groups='Gaming';profiles='Evening';uptime=9;memory=10 }
+    $rowC = [pscustomobject]@{ id='c';name='Beta';status='Path unknown';process='demo.exe';path='C:\C\demo.exe';starter='C:\C\start.cmd';groups='Work';profiles='Evening';uptime=$null;memory=$null }
+    $rows = @($rowA,$rowB,$rowC)
+    Assert-Equal (Test-ViewMatch $rowA 'DEMO work' 'Running') $true 'Search matches across fields case-insensitively'
+    Assert-Equal (Test-ViewMatch $rowA 'evening' 'All statuses') $false 'Search excludes nonmatching profile'
+    Assert-Equal (Test-ViewMatch $rowC '' 'Uncertain') $true 'Uncertain status filter includes path unknown'
+    Assert-Equal (Test-ViewMatch $rowA '' 'Not running') $false 'Status filter excludes running app'
+    $sorted = @(Get-OrderedRows $rows 'name' $false)
+    Assert-Equal $sorted[0].id 'b' 'Name sorting ascending'
+    $sorted = @(Get-OrderedRows $rows 'uptime' $true)
+    Assert-Equal $sorted[0].id 'a' 'Uptime sorts numerically descending'
+    Assert-Equal $sorted[2].id 'c' 'Unavailable metric sorts last descending'
+    Assert-Equal (Format-Uptime 3661) '1h 1m' 'Uptime formatting'
+    Assert-Equal $rows[0].id 'a' 'Sorting does not mutate original ordering'
+
+    # Verify optional metric getters are not touched by launch-time snapshots.
+    $script:UptimeReads=0; $script:MemoryReads=0
+    $script:MockProcess | Add-Member -MemberType ScriptProperty -Name StartTime -Value {
+        $script:UptimeReads++; return [datetime]::Now.AddMinutes(-5)
+    }
+    $script:MockProcess | Add-Member -MemberType ScriptProperty -Name WorkingSet64 -Value {
+        $script:MemoryReads++; return 64MB
+    }
+    $snapshot = @(Get-ProcessSnapshot -Names @('demo'))
+    Assert-Equal $script:UptimeReads 0 'Default snapshots do not inspect start time'
+    Assert-Equal $script:MemoryReads 0 'Default snapshots do not inspect memory'
+    $snapshot = @(Get-ProcessSnapshot -Names @('demo') -IncludeUptime -IncludeMemory)
+    Assert-Equal $script:UptimeReads 1 'Uptime collected only when requested'
+    Assert-Equal $script:MemoryReads 1 'Memory collected only when requested'
+    $metrics = Get-ProgramMetrics ([pscustomobject]@{process='demo';processPath=''}) $snapshot
+    Assert-Equal ($metrics.uptime -ge 299 -and $metrics.uptime -le 305) $true 'Uptime from matching process'
+    Assert-Equal $metrics.memory 64MB 'Working set from matching process'
 
     Write-Host "`nAll $script:Passed checks passed." -ForegroundColor Green
 } finally {
