@@ -10,6 +10,7 @@ function Normalize-ProcessName([string]$name) {
 function Expand-PathValue([string]$value) { return [Environment]::ExpandEnvironmentVariables($value.Trim()) }
 . (Join-Path $PSScriptRoot 'ProgramStarter.Core.ps1')
 . (Join-Path $PSScriptRoot 'ProgramStarter.UI.ps1')
+. (Join-Path $PSScriptRoot 'ProgramStarter.Automation.ps1')
 $script:Pending = @{}
 $script:ConfigDir = Join-Path ([IO.Path]::GetTempPath()) ('ProgramStarter-test-' + [guid]::NewGuid())
 $script:ConfigPath = Join-Path $script:ConfigDir 'programs.json'
@@ -26,7 +27,7 @@ function Assert-Rejected([scriptblock]$action,[string]$description) {
     Assert-Equal $rejected $true $description
 }
 try {
-    foreach ($file in @('ProgramStarter.ps1','ProgramStarter.Core.ps1','ProgramStarter.UI.ps1','Test-ProgramStarter.ps1')) {
+    foreach ($file in @('ProgramStarter.ps1','ProgramStarter.Core.ps1','ProgramStarter.UI.ps1','ProgramStarter.Automation.ps1','Test-ProgramStarter.ps1')) {
         $tokens = $null; $errors = $null
         [void][System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot $file),[ref]$tokens,[ref]$errors)
         Assert-Equal $errors.Count 0 "PowerShell syntax: $file"
@@ -212,6 +213,100 @@ try {
     $metrics = Get-ProgramMetrics ([pscustomobject]@{process='demo';processPath=''}) $snapshot
     Assert-Equal ($metrics.uptime -ge 299 -and $metrics.uptime -le 305) $true 'Uptime from matching process'
     Assert-Equal $metrics.memory 64MB 'Working set from matching process'
+
+    # Automation requests resolve only configured apps, in profile order.
+    $fixture = Convert-Config ($legacy | ConvertFrom-Json)
+    $fixture.programs[1].process='notfound'
+    $fixture.groups=@([pscustomobject]@{id='g1';name='Work';members=@('b')})
+    $fixture.profiles=@([pscustomobject]@{id='p1';name='Morning Work';steps=@(
+        [pscustomobject]@{programId='b';delaySeconds=4},
+        [pscustomobject]@{programId='a';delaySeconds=11}
+    )})
+    $spec = New-CommandSpec 'Morning Work' '' '' $false $false $true $false
+    Assert-Equal $spec.action 'run' 'Profile CLI implies a launch request'
+    $selection = Resolve-CommandSteps $fixture $spec
+    Assert-Equal $selection.steps[0].program.id 'b' 'CLI profile respects startup order'
+    Assert-Equal $selection.steps[1].delaySeconds 11 'CLI profile preserves delay'
+    $byId = New-CommandSpec '' 'p1' '' $false $false $true $false
+    Assert-Equal (Resolve-CommandSteps $fixture $byId).label 'Morning Work' 'Stable profile ID resolves'
+    $groupSpec = New-CommandSpec '' '' 'work' $true $false $false $false
+    Assert-Equal (Resolve-CommandSteps $fixture $groupSpec).steps.Count 1 'Group CLI resolves only group members'
+    Assert-Equal (Resolve-CommandSteps $fixture $groupSpec).steps[0].program.id 'b' 'Group matching case insensitive'
+    Assert-Rejected { New-CommandSpec 'Morning Work' '' 'Work' $true $false $false $false } 'Conflicting selectors rejected'
+    Assert-Rejected { New-CommandSpec '' '' 'Work' $false $false $false $false } 'Group without run/check rejected'
+    Assert-Rejected { New-CommandSpec '' '' '' $true $true $false $false } 'Check-only plus launch rejected'
+    Assert-Rejected { New-CommandSpec '' '' '' $false $false $false $true } 'JSON requires check-only'
+    $missing = New-CommandSpec 'Missing Profile' '' '' $false $false $false $false
+    Assert-Rejected { Resolve-CommandSteps $fixture $missing } 'Unknown profile rejected'
+
+    # Portable JSON and pre-import backup, all inside test temp directory.
+    $portable = Join-Path $script:ConfigDir 'portable.json'
+    Export-PortableConfig $fixture $portable
+    $roundtrip = Read-PortableConfig $portable
+    Assert-Equal $roundtrip.programs.Count 2 'Export/import preserves app entries'
+    Assert-Equal $roundtrip.profiles[0].steps[1].delaySeconds 11 'Export/import preserves profile delays'
+    Export-PortableConfig $fixture $portable
+    Assert-Equal (Read-PortableConfig $portable).groups[0].members[0] 'b' 'Export can safely replace a chosen file'
+    Save-Config $fixture
+    $beforeImport = [IO.File]::ReadAllText($script:ConfigPath)
+    $preImport = New-ImportBackup
+    Assert-Equal ([IO.File]::ReadAllText($preImport)) $beforeImport 'Pre-import backup byte-for-byte'
+    Assert-Equal ([IO.File]::ReadAllText($script:ConfigPath)) $beforeImport 'Backup does not modify active config'
+    $check = New-CommandSpec '' '' '' $false $true $false $true
+    $report = Invoke-CheckOnly $check | ConvertFrom-Json
+    Assert-Equal $report.total 2 'Check-only reports selected programs'
+    Assert-Equal $report.running 1 'Check-only matches the simulated running process'
+    Assert-Equal $script:CheckExitCode 2 'Check-only nonzero status for missing app'
+    Assert-Equal ([IO.File]::ReadAllText($script:ConfigPath)) $beforeImport 'Check-only does not write config'
+    Assert-Equal (Get-ShortcutArguments 'C:\Program Files\ProgramStarter\ProgramStarter.ps1' 'p1') '-NoLogo -NoProfile -STA -ExecutionPolicy RemoteSigned -WindowStyle Hidden -File "C:\Program Files\ProgramStarter\ProgramStarter.ps1" -StartHidden -ProfileId "p1"' 'Shortcut uses quoted script path and stable profile ID'
+
+    # Exercise the real receiver without a GUI or running any processes.
+    $receiver = $ast.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Receive-AutomationCommand' },$true)
+    . ([scriptblock]::Create($receiver.Extent.Text))
+    $script:MailboxDir = Join-Path $script:ConfigDir 'mailbox'
+    [void][IO.Directory]::CreateDirectory($script:MailboxDir)
+    $script:Programs=@($fixture.programs); $script:Groups=@($fixture.groups); $script:Profiles=@($fixture.profiles)
+    $script:TrayMode=$false; $script:Busy=$false; $script:DialogOpen=$false; $script:MailboxActive=$false; $script:QueueTickActive=$false
+    $script:DispatchCount=0; $script:DispatchAcknowledged=$false
+    function Invoke-AutomationCommand($command,$resolved) {
+        $script:DispatchCount++
+        $script:DispatchAcknowledged = [IO.File]::Exists($script:ExpectedResponse)
+        $script:DispatchedFirst = $resolved.steps[0].program.id
+    }
+    function Report-AutomationError([string]$message) { $script:ReportedAutomationError=$message }
+    $request=New-MailboxRequest $spec
+    $requestPath=Join-Path $script:MailboxDir "request-$($request.id).json"
+    $script:ExpectedResponse=Join-Path $script:MailboxDir "response-$($request.id).json"
+    Write-MailboxJson $requestPath $request
+    Receive-AutomationCommand
+    $response=Get-Content -LiteralPath $script:ExpectedResponse -Raw | ConvertFrom-Json
+    Assert-Equal $response.accepted $true 'Resident instance accepts validated request'
+    Assert-Equal $script:DispatchCount 1 'Request dispatched exactly once'
+    Assert-Equal $script:DispatchAcknowledged $true 'Acknowledgement written before dispatch'
+    Assert-Equal $script:DispatchedFirst 'b' 'Receiver preserves profile order'
+    Receive-AutomationCommand
+    Assert-Equal $script:DispatchCount 1 'Claimed request cannot be dispatched twice'
+
+    $request=New-MailboxRequest $spec
+    $requestPath=Join-Path $script:MailboxDir "request-$($request.id).json"
+    $responsePath=Join-Path $script:MailboxDir "response-$($request.id).json"
+    Write-MailboxJson $requestPath $request
+    $script:QueueTickActive=$true
+    Receive-AutomationCommand
+    Assert-Equal ([IO.File]::Exists($requestPath)) $true 'Mailbox does not dispatch during UAC/active queue tick'
+    $script:QueueTickActive=$false; $script:Busy=$true
+    Receive-AutomationCommand
+    $response=Get-Content -LiteralPath $responsePath -Raw | ConvertFrom-Json
+    Assert-Equal $response.accepted $false 'Busy resident instance rejects competing launch'
+    Assert-Equal $script:DispatchCount 1 'Busy rejection never dispatches'
+
+    $script:Busy=$false
+    $expired=New-MailboxRequest $spec
+    $expired.createdUtcTicks=[string]([datetime]::UtcNow.AddMinutes(-1).Ticks)
+    Assert-Rejected { Confirm-MailboxRequest $expired $expired.id ([datetime]::UtcNow) } 'Expired command cannot replay'
+    $badRequest=New-MailboxRequest $spec
+    $badRequest.action='execute-arbitrary'
+    Assert-Rejected { Confirm-MailboxRequest $badRequest $badRequest.id ([datetime]::UtcNow) } 'Unsupported mailbox operation rejected'
 
     Write-Host "`nAll $script:Passed checks passed." -ForegroundColor Green
 } finally {

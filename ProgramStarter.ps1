@@ -1,10 +1,18 @@
 ﻿#requires -Version 5.1
 <#
-Program Starter v2.1 - Windows PowerShell 5.1 / Windows 11
+Program Starter v2.2 - Windows PowerShell 5.1 / Windows 11
 Run with Windows PowerShell in STA mode. No administrator rights required.
 #>
 [CmdletBinding()]
-param()
+param(
+    [Alias('Profile')][string]$ProfileName,
+    [string]$ProfileId,
+    [string]$Group,
+    [switch]$RunMissing,
+    [switch]$StartHidden,
+    [switch]$CheckOnly,
+    [switch]$AsJson
+)
 
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Windows.Forms
@@ -32,6 +40,9 @@ $script:RefreshingFilters = $false
 $script:RebuildingList = $false
 $script:Pending = @{}
 $script:SessionId = (Get-Process -Id $PID).SessionId
+$script:MainScriptPath = $PSCommandPath
+$script:MailboxDir = Join-Path $script:ConfigDir ('ipc-session-' + $script:SessionId)
+$script:MailboxActive = $false
 $script:Busy = $false
 $script:QueueTickActive = $false
 
@@ -57,6 +68,15 @@ function Get-SessionProcesses {
 # Configuration and detection logic is kept separate from the GUI for testing.
 . (Join-Path $PSScriptRoot 'ProgramStarter.Core.ps1')
 . (Join-Path $PSScriptRoot 'ProgramStarter.UI.ps1')
+. (Join-Path $PSScriptRoot 'ProgramStarter.Automation.ps1')
+
+try {
+    $script:CommandSpec = New-CommandSpec $ProfileName $ProfileId $Group ([bool]$RunMissing) ([bool]$CheckOnly) ([bool]$StartHidden) ([bool]$AsJson)
+    if ($CheckOnly) { Invoke-CheckOnly $script:CommandSpec; exit $script:CheckExitCode }
+} catch {
+    Write-Error $_.Exception.Message -ErrorAction Continue
+    exit 1
+}
 
 function New-Button([string]$label, [scriptblock]$handler) {
     $button = New-Object System.Windows.Forms.Button
@@ -899,6 +919,189 @@ function Update-TrayProfiles {
     try { Set-MenuTheme $script:TrayProfiles.DropDown $script:Dark } catch {}
 }
 
+function Report-AutomationError([string]$message) {
+    $script:Message.Text = $message
+    if (-not $script:Form.Visible) {
+        $script:Tray.ShowBalloonTip(4500,'Program Starter',$message,'Warning')
+    }
+}
+function Invoke-AutomationCommand($spec,$selection) {
+    if ($spec.action -eq 'open') { Show-MainWindow; return }
+    if ($spec.action -eq 'hidden') { return }
+    if ($spec.action -eq 'run') { Begin-Queue $selection.steps $selection.label }
+}
+function Receive-AutomationCommand {
+    if ($script:MailboxActive -or $script:QueueTickActive) { return }
+    if (-not (Test-Path -LiteralPath $script:MailboxDir -PathType Container)) { return }
+    $script:MailboxActive = $true
+    try {
+        $file = Get-ChildItem -LiteralPath $script:MailboxDir -Filter 'request-*.json' -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -match '^request-[0-9a-f]{32}\.json$' } | Sort-Object LastWriteTimeUtc | Select-Object -First 1
+        if (-not $file -or $file.Name -notmatch '^request-([0-9a-f]{32})\.json$') { return }
+        $id = $file.Name.Substring(8,32)
+        $claimed = Join-Path $script:MailboxDir "processing-$id.json"
+        $responsePath = Join-Path $script:MailboxDir "response-$id.json"
+        try { [IO.File]::Move($file.FullName,$claimed) } catch { return }
+        $response = @{ id=$id; accepted=$false; message='' }
+        $spec = $null; $selection = $null
+        try {
+            if ((Get-Item -LiteralPath $claimed).Length -gt 16384) { throw 'Command request too large.' }
+            $raw = Get-Content -LiteralPath $claimed -Raw -Encoding UTF8 | ConvertFrom-Json
+            $spec = Confirm-MailboxRequest $raw $id ([datetime]::UtcNow)
+            if ($spec.action -eq 'open' -and $script:DialogOpen) { throw 'A Program Starter dialog is open. Close it before opening the main window.' }
+            if ($spec.action -eq 'run') {
+                if ($script:Busy -or $script:DialogOpen) { throw 'Program Starter is busy. Wait for the current queue or dialog to finish.' }
+                $selection = Resolve-CommandSteps (New-Config $script:Programs $script:Groups $script:Profiles $script:TrayMode) $spec
+                if (-not $selection.steps.Count) { throw 'The requested group or profile contains no applications.' }
+            }
+            $response.accepted = $true
+            $response.message = if ($spec.action -eq 'run') { "Accepted: $($selection.label). Launch results appear in Program Starter." } else { 'Existing Program Starter instance acknowledged.' }
+        } catch { $response.message = $_.Exception.Message }
+        try {
+            # Acknowledgement precedes launch dispatch, which can block on UAC.
+            # If acknowledgement fails, do NOT execute the request.
+            Write-MailboxJson $responsePath $response
+        } catch {
+            Report-AutomationError ('Could not acknowledge command: ' + $_.Exception.Message)
+            return
+        } finally { try { [IO.File]::Delete($claimed) } catch {} }
+        if ($response.accepted) {
+            try { Invoke-AutomationCommand $spec $selection }
+            catch { Report-AutomationError $_.Exception.Message }
+        } elseif ($response.message -ne 'Command request expired.') {
+            Report-AutomationError $response.message
+        }
+    } finally { $script:MailboxActive = $false }
+}
+function Create-ProfileDesktopShortcut($launchProfile) {
+    if (-not $launchProfile) { Show-Error 'Select a launch profile first.'; return }
+    try {
+        $desktop = [Environment]::GetFolderPath('DesktopDirectory')
+        if (-not $desktop -or -not [IO.Directory]::Exists($desktop)) { throw 'Your Desktop directory is unavailable.' }
+        $base = Get-SafeShortcutName $launchProfile.name
+        $path = Join-Path $desktop ($base+'.lnk')
+        $number = 2
+        while ([IO.File]::Exists($path)) { $path = Join-Path $desktop ($base+" ($number).lnk"); $number++ }
+        New-ProgramStarterShortcut $path $launchProfile.id
+        [void][Windows.Forms.MessageBox]::Show("Shortcut created on your Desktop:`n$([IO.Path]::GetFileName($path))`n`nIt will launch the selected profile, using the running tray instance if available.",'Profile shortcut','OK','Information')
+    } catch { Show-Error $_.Exception.Message }
+}
+function Get-StartupDescription {
+    try {
+        $path = Get-StartupShortcutPath
+        if (Test-OwnStartupShortcut $path) { return 'Windows login: shortcut installed (tray only)' }
+        if ([IO.File]::Exists($path)) { return 'Windows login: shortcut name is occupied' }
+        return 'Windows login: disabled'
+    } catch { return ('Windows login: unavailable - ' + $_.Exception.Message) }
+}
+function Set-LoginStartup([bool]$enable) {
+    try {
+        $path = Get-StartupShortcutPath
+        if ([IO.File]::Exists($path) -and -not (Test-OwnStartupShortcut $path)) {
+            throw 'The startup shortcut name is occupied by an unrelated shortcut. It was not changed.'
+        }
+        if ($enable) {
+            if ([Windows.Forms.MessageBox]::Show('Start Program Starter in your system tray each time you log into Windows? No launch profile will run automatically.','Enable Windows startup','YesNo','Question') -ne 'Yes') { return }
+            New-ProgramStarterShortcut $path
+        } elseif ([IO.File]::Exists($path)) {
+            if ([Windows.Forms.MessageBox]::Show('Remove the Program Starter login shortcut? This will not close the running utility.','Disable Windows startup','YesNo','Question') -ne 'Yes') { return }
+            [IO.File]::Delete($path)
+        }
+    } catch { Show-Error $_.Exception.Message }
+}
+function Show-ExportConfiguration($owner) {
+    $picker = New-Object Windows.Forms.SaveFileDialog
+    $picker.Title = 'Export Program Starter configuration'
+    $picker.Filter = 'JSON configuration (*.json)|*.json'
+    $picker.FileName = 'ProgramStarter-configuration.json'
+    $picker.DefaultExt='json'; $picker.AddExtension=$true; $picker.OverwritePrompt=$true
+    try {
+        if ($picker.ShowDialog($owner) -ne 'OK') { return }
+        $full = [IO.Path]::GetFullPath($picker.FileName)
+        if ($full -ieq [IO.Path]::GetFullPath($script:ConfigPath) -or $full -ieq [IO.Path]::GetFullPath($script:UiPath)) {
+            throw 'Choose a destination outside the active configuration/preferences files.'
+        }
+        Export-PortableConfig (New-Config $script:Programs $script:Groups $script:Profiles $script:TrayMode) $full
+        [void][Windows.Forms.MessageBox]::Show("Configuration exported.`n`nIt may contain private paths and command-line arguments. Keep it secure.",'Export configuration','OK','Information')
+    } catch { Show-Error $_.Exception.Message }
+    finally { $picker.Dispose() }
+}
+function Show-ImportConfiguration($owner) {
+    $picker = New-Object Windows.Forms.OpenFileDialog
+    $picker.Title = 'Import Program Starter configuration'
+    $picker.Filter = 'JSON configuration (*.json;*.bak)|*.json;*.bak|All files (*.*)|*.*'
+    try {
+        if ($picker.ShowDialog($owner) -ne 'OK') { return $false }
+        $imported = Read-PortableConfig $picker.FileName
+        $prompt = "Replace your current configuration with $($imported.programs.Count) programs, $($imported.groups.Count) groups and $($imported.profiles.Count) profiles?`n`nA pre-import backup will be created. Importing does not start anything. Only import files you trust; review their starter paths and arguments before launching."
+        if ([Windows.Forms.MessageBox]::Show($prompt,'Import configuration','YesNo','Warning') -ne 'Yes') { return $false }
+        $backup = New-ImportBackup
+        $ok = Commit-Config $imported.programs $imported.groups $imported.profiles $imported.settings.trayMode
+        if ($ok) {
+            $script:Message.Text = 'Configuration imported. Review paths before launching.'
+            $details = if ($backup) { "Backup:`n$backup" } else { 'There was no previous configuration file.' }
+            [void][Windows.Forms.MessageBox]::Show("Import complete.`n`n$details",'Import configuration','OK','Information')
+        }
+        return [bool]$ok
+    } catch { Show-Error $_.Exception.Message; return $false }
+    finally { $picker.Dispose() }
+}
+function Show-AutomationSettings {
+    if ($script:Busy -or $script:DialogOpen) { return }
+    $dialog = New-Object Windows.Forms.Form
+    $dialog.Text='Automation and integration'
+    $dialog.Size=New-Object Drawing.Size(720,490)
+    $dialog.MinimumSize=New-Object Drawing.Size(640,460)
+    $dialog.StartPosition='CenterParent'; $dialog.Font=$script:Form.Font
+    $layout=New-Object Windows.Forms.TableLayoutPanel
+    $layout.Dock='Fill'; $layout.Padding=New-Object Windows.Forms.Padding(14)
+    $layout.ColumnCount=1; $layout.RowCount=8
+    foreach ($style in @('AutoSize','AutoSize','AutoSize','AutoSize','AutoSize','AutoSize','Percent','AutoSize')) {
+        if ($style -eq 'Percent') { [void]$layout.RowStyles.Add((New-Object Windows.Forms.RowStyle('Percent',100))) }
+        else { [void]$layout.RowStyles.Add((New-Object Windows.Forms.RowStyle('AutoSize'))) }
+    }
+    $dialog.Controls.Add($layout)
+    $heading=New-Label 'Desktop profile shortcuts'
+    $heading.Font=New-Object Drawing.Font('Segoe UI',12,[Drawing.FontStyle]::Bold)
+    $layout.Controls.Add($heading,0,0)
+    $profileRow=New-Flow
+    $combo=New-Combo; $combo.Width=290
+    foreach ($p in $script:Profiles) { [void]$combo.Items.Add($p.name) }
+    if ($combo.Items.Count) { $combo.SelectedIndex=0 }
+    $profileRow.Controls.Add($combo)
+    $create=New-Button 'Create Desktop shortcut' {
+        if ($combo.SelectedIndex -ge 0) { Create-ProfileDesktopShortcut $script:Profiles[$combo.SelectedIndex] }
+    }
+    $create.Enabled=($combo.Items.Count -gt 0)
+    $profileRow.Controls.Add($create)
+    $layout.Controls.Add($profileRow,0,1)
+    $loginTitle=New-Label 'Windows login startup'
+    $loginTitle.Font=New-Object Drawing.Font('Segoe UI',12,[Drawing.FontStyle]::Bold)
+    $layout.Controls.Add($loginTitle,0,2)
+    $startup=New-Label (Get-StartupDescription)
+    $layout.Controls.Add($startup,0,3)
+    $loginRow=New-Flow
+    $loginRow.Controls.Add((New-Button 'Enable / update login shortcut' { Set-LoginStartup $true; $startup.Text=Get-StartupDescription }))
+    $loginRow.Controls.Add((New-Button 'Disable login startup' { Set-LoginStartup $false; $startup.Text=Get-StartupDescription }))
+    $layout.Controls.Add($loginRow,0,4)
+    $transfer=New-Flow
+    $transfer.Controls.Add((New-Button 'Export configuration...' { Show-ExportConfiguration $dialog }))
+    $transfer.Controls.Add((New-Button 'Import configuration...' {
+        if (Show-ImportConfiguration $dialog) { $dialog.Close() }
+    }))
+    $layout.Controls.Add($transfer,0,5)
+    $layout.Controls.Add((New-Label "Login startup opens the tray only; it never launches a profile by itself.`nUse CLI options and desktop shortcuts to launch named profiles or groups.`nExport includes programs, groups, profiles and saved tray preference."),0,6)
+    $bottom=New-Flow; $bottom.FlowDirection='RightToLeft'
+    $close=New-Button 'Close' { $dialog.Close() }
+    $bottom.Controls.Add($close); $dialog.CancelButton=$close
+    $layout.Controls.Add($bottom,0,7)
+    $script:DialogOpen=$true
+    try {
+        try { Set-ControlTheme $dialog $script:Dark } catch {}
+        [void]$dialog.ShowDialog($script:Form)
+    } finally { $script:DialogOpen=$false; $dialog.Dispose() }
+}
+
 $script:Migrated = $false
 $script:LastQueueErrors = $null
 $script:DialogOpen = $false
@@ -908,8 +1111,17 @@ $ownsMutex = $false
 try { $ownsMutex = $script:Mutex.WaitOne(0) } catch [System.Threading.AbandonedMutexException] { $ownsMutex = $true }
 if (-not $ownsMutex) {
     $script:Mutex.Dispose()
-    [void][Windows.Forms.MessageBox]::Show('Program Starter is already running. If its window is hidden, open it from the system tray.','Program Starter','OK','Information')
-    exit 0
+    try {
+        $reply = Send-MailboxCommand $script:CommandSpec
+        if (-not $reply.accepted) { throw $reply.message }
+        Write-Host $reply.message
+        exit 0
+    } catch {
+        Write-Error $_.Exception.Message -ErrorAction Continue
+        # Hidden shortcuts have no visible console; make delivery failures clear.
+        if ($StartHidden -or $script:CommandSpec.action -eq 'open') { Show-Error $_.Exception.Message }
+        exit 1
+    }
 }
 try {
     $config = Load-Config
@@ -917,16 +1129,29 @@ try {
     $script:Groups = @($config.groups)
     $script:Profiles = @($config.profiles)
     $script:TrayMode = $config.settings.trayMode
+    try { Clear-OldMailboxFiles } catch {}
 } catch {
     Show-Error ("Cannot read or migrate the saved configuration. Check the configuration and backup files.`n`n$script:ConfigPath`n`n" + $_.Exception.Message)
     $script:Mutex.ReleaseMutex(); $script:Mutex.Dispose()
     exit 1
 }
 
+$script:InitialSelection = $null
+try {
+    if ($script:CommandSpec.action -eq 'run') {
+        $script:InitialSelection = Resolve-CommandSteps $config $script:CommandSpec
+        if (-not $script:InitialSelection.steps.Count) { throw 'The requested group or profile contains no applications.' }
+    }
+} catch {
+    Write-Error $_.Exception.Message -ErrorAction Continue
+    if ($StartHidden) { Show-Error $_.Exception.Message }
+    $script:Mutex.ReleaseMutex(); $script:Mutex.Dispose()
+    exit 1
+}
 $script:Ui = Read-UiPreferences
 $script:ColumnDefinitions = @(Get-ColumnDefinitions)
 $script:Form = New-Object Windows.Forms.Form
-$script:Form.Text = 'Program Starter 2.1'
+$script:Form.Text = 'Program Starter 2.2'
 $script:Form.Size = New-Object Drawing.Size(1240,780)
 $script:Form.MinimumSize = New-Object Drawing.Size(790,620)
 $script:Form.StartPosition = 'CenterScreen'
@@ -934,6 +1159,7 @@ $script:Form.Font = New-Object Drawing.Font('Segoe UI',10)
 $script:Form.AutoScaleMode = 'Dpi'
 $script:Form.Icon = [Drawing.SystemIcons]::Application
 Restore-WindowPreferences
+if ($StartHidden) { $script:Form.Opacity=0; $script:Form.ShowInTaskbar=$false }
 
 $main = New-Object Windows.Forms.TableLayoutPanel
 $main.Dock = 'Fill'; $main.Padding = New-Object Windows.Forms.Padding(12)
@@ -943,7 +1169,7 @@ foreach ($style in @('AutoSize','AutoSize','AutoSize','AutoSize','AutoSize','Aut
     else { [void]$main.RowStyles.Add((New-Object Windows.Forms.RowStyle('AutoSize'))) }
 }
 $script:Form.Controls.Add($main)
-$title = New-Label 'Program Starter 2.1'
+$title = New-Label 'Program Starter 2.2'
 $title.Font = New-Object Drawing.Font('Segoe UI',18,[Drawing.FontStyle]::Bold)
 $main.Controls.Add($title,0,0)
 $main.Controls.Add((New-Label 'Groups, search and status filter the list. Launch profiles always use their own order and membership.'),0,1)
@@ -1132,6 +1358,7 @@ $script:RemoveProgramButton = New-Button 'Remove selected' {
     }
 }
 $configuration.Controls.Add($script:RemoveProgramButton)
+$configuration.Controls.Add((New-Button 'Automation...' { Show-AutomationSettings }))
 $configuration.Controls.Add((New-Button 'Open config folder' {
     try { [void][IO.Directory]::CreateDirectory($script:ConfigDir); Start-Process explorer.exe -ArgumentList ('"' + $script:ConfigDir + '"') }
     catch { Show-Error $_.Exception.Message }
@@ -1247,11 +1474,26 @@ $script:QueueTimer.Add_Tick({
 $timer = New-Object Windows.Forms.Timer
 $timer.Interval = 2500
 $timer.Add_Tick({ if ($script:QueueTickActive) { return }; try { Update-Status } catch { $script:Message.Text = 'Refresh failed: ' + $_.Exception.Message } })
+$script:MailboxTimer = New-Object Windows.Forms.Timer
+$script:MailboxTimer.Interval=500
+$script:MailboxTimer.Add_Tick({
+    try { Receive-AutomationCommand } catch { Report-AutomationError $_.Exception.Message }
+})
 $script:Form.Add_Shown({
+    if ($StartHidden) {
+        $script:Form.Hide()
+        $script:Form.Opacity=1
+        $script:Form.ShowInTaskbar=$true
+    }
     Refresh-Filters '' '' $false
     $timer.Start()
+    $script:MailboxTimer.Start()
     if ($script:Migrated) { $script:Message.Text = 'Migrated v1 configuration. Original saved as programs.json.v1.bak.' }
     elseif ($script:UiReadWarning) { $script:Message.Text = $script:UiReadWarning }
+    if ($script:CommandSpec.action -eq 'run') {
+        try { Invoke-AutomationCommand $script:CommandSpec $script:InitialSelection }
+        catch { Report-AutomationError $_.Exception.Message }
+    }
 })
 $script:Form.Add_Resize({
     if ($script:Form.WindowState -ne 'Minimized') { $script:LastWindowMaximized = ($script:Form.WindowState -eq 'Maximized') }
@@ -1277,12 +1519,12 @@ $script:Form.Add_FormClosing({
     }
     Capture-WindowPreferences
     Save-UiPreferences
-    $timer.Stop(); $script:QueueTimer.Stop(); $script:Tray.Visible = $false
+    $timer.Stop(); $script:QueueTimer.Stop(); $script:MailboxTimer.Stop(); $script:Tray.Visible = $false
 })
 # Application.Run preserves the message loop when the main form is hidden.
 try { [Windows.Forms.Application]::Run($script:Form) }
 finally {
-    $timer.Dispose(); $script:QueueTimer.Dispose()
+    $timer.Dispose(); $script:QueueTimer.Dispose(); $script:MailboxTimer.Dispose()
     $script:Tray.Visible = $false; $script:Tray.Dispose(); $script:TrayMenu.Dispose(); $script:RowMenu.Dispose(); $script:Form.Dispose(); $script:ImageList.Dispose()
     foreach ($ico in $script:IconResources) { $ico.Dispose() }
     $script:Mutex.ReleaseMutex(); $script:Mutex.Dispose()

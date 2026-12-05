@@ -1,4 +1,4 @@
-# Program Starter 2.1
+# Program Starter 2.2
 
 **Requirements:** Windows 11 / Windows PowerShell 5.1 (included with Windows).
 
@@ -7,11 +7,11 @@
 1. Close the original Program Starter window completely.
 2. Extract the ZIP into a folder (e.g. `C:\Tools\ProgramStarter-v2`).
 
-   Alternatively, replace the old launcher and script with **all files** in the ZIP. The `ProgramStarter.Core.ps1` and `ProgramStarter.UI.ps1` files are required.
+   Alternatively, replace the old launcher and script with **all files** in the ZIP. The `ProgramStarter.Core.ps1`, `ProgramStarter.UI.ps1` and `ProgramStarter.Automation.ps1` files are required.
 3. Double-click `ProgramStarter.cmd`.
 4. Your original applications, filenames, launch commands, arguments, and working directories are retained. Migration happens on first startup. They initially appear under **All programs** and **Ungrouped**; no group or profile memberships are assumed.
 
-## Upgrade from 2.0 or 2.0.1
+## Upgrade from 2.0, 2.0.1 or 2.1
 
 Close Program Starter completely (including the tray icon) and replace the files. Your existing v2 configuration remains compatible. No new application configuration migration is required.
 
@@ -20,6 +20,85 @@ Close Program Starter completely (including the tray icon) and replace the files
 The launch queue is paused while a launch request is in progress. Pending status is reserved before invoking Windows, and the 60-second startup grace period begins when the request returns. Filename-only monitoring no longer reads executable paths. Monitoring does not restart closed apps.
 
 The local `launch.log` in the configuration folder records `REQUEST`, `RETURNED`, and `FAILED` events without starter paths or arguments. If multiple elevation prompts occur with only one request, examine whether the application or its starter is invoking elevation itself. Do not disable UAC.
+
+## What's new in 2.2: automation and integration
+
+Open **Automation...** in the main window to create profile shortcuts, manage Windows login startup, and export or import your application configuration.
+
+### Command-line control
+
+The existing launchers accept command-line arguments. The hidden launcher hides the console but does not hide the GUI unless `-StartHidden` is also supplied.
+
+From PowerShell in the Program Starter directory:
+
+```powershell
+.\ProgramStarter-Hidden.cmd -Profile "Gaming Evening" -StartHidden
+.\ProgramStarter-Hidden.cmd -Group "Development" -RunMissing -StartHidden
+.\ProgramStarter-Hidden.cmd -RunMissing -StartHidden
+.\ProgramStarter-Hidden.cmd -StartHidden
+```
+
+| Parameter | Behaviour |
+| --- | --- |
+| `-Profile "Name"` | Run the named launch profile, using its saved order and delays. |
+| `-ProfileId "ID"` | Run a profile by its stable configuration ID; used by desktop shortcuts. |
+| `-Group "Name" -RunMissing` | Run missing applications in the named group. |
+| `-RunMissing` | Run all missing configured applications. |
+| `-StartHidden` | Start Program Starter in the system tray if it is not already running. |
+| `-CheckOnly` | Report a read-only process snapshot, with no application launches or GUI. |
+| `-AsJson` | With `-CheckOnly`, produce machine-readable JSON. |
+
+Only one group or profile selector may be supplied. `-CheckOnly` may be combined with a group or profile selector but not with `-RunMissing` or `-StartHidden`.
+
+If an instance is already running, commands are passed to that instance within your Windows user account/session. The existing queue is reused; no second launch engine is created. An already visible instance is not hidden by `-StartHidden`. Running the launcher without arguments opens the resident instance.
+
+A successful command acknowledgement means the request was accepted, not that all applications have completed startup. Commands are rejected when a launch queue or modal dialog is already active (or can time out while a UAC prompt is open). Do not blindly retry a timed-out request: check the existing instance and launch log first. The sender waits up to 20 seconds, and stale requests are not executed.
+
+If no instance exists, a launch command starts Program Starter and keeps it running for monitoring. The console launcher waits until that instance exits; use the hidden launcher for desktop/task automation that should return immediately. The hidden launcher itself cannot return the final launch outcome.
+
+### Read-only status checks
+
+Use the console launcher for status output and exit codes:
+
+```powershell
+.\ProgramStarter.cmd -CheckOnly
+.\ProgramStarter.cmd -Group "Development" -CheckOnly
+.\ProgramStarter.cmd -Profile "Gaming Evening" -CheckOnly -AsJson
+$LASTEXITCODE
+```
+
+Exit codes for check-only requests:
+
+| Code | Meaning |
+| --- | --- |
+| 0 | All selected applications are running (including an empty selection). |
+| 1 | Invalid arguments, configuration or command error. |
+| 2 | At least one selected application is not running or its status is uncertain. |
+
+Status checks do not launch applications, rewrite the configuration or query optional resource metrics. They take an independent process snapshot, so they do not reflect the resident instance's in-memory startup grace periods.
+
+### Desktop shortcuts for profiles
+
+1. Open **Automation...**.
+2. Choose a launch profile.
+3. Click **Create Desktop shortcut**.
+
+The shortcut starts the profile through the existing instance, or starts Program Starter hidden if no instance is running. Shortcuts use the profile ID, so renaming a profile does not break its shortcut. If you delete a profile, its shortcut will report an error. Recreate shortcuts if you move the Program Starter installation to another directory.
+
+### Start Program Starter when you log in
+
+In **Automation...**, choose **Enable / update login shortcut** and confirm. This adds a shortcut to the current user's Windows Startup folder, with no administrator privileges required.
+
+It opens Program Starter in the tray; **it does not launch any profile automatically**. Use **Disable login startup** to remove the utility's own shortcut. Windows Startup Apps settings or organisational policy can still disable startup. Update the shortcut if you move the installation.
+
+### Import and export configuration
+
+- **Export configuration...** saves portable JSON containing application names, process paths, starter files, arguments, groups, profiles, order, delays and the tray setting. It does not include view settings, launch logs or Windows login shortcuts.
+- **Import configuration...** validates a v1 or v2 configuration, previews application/group/profile counts, and asks for confirmation before replacing the current list. Import is a replacement, not a merge.
+- A separate timestamped backup is created before import, in the normal configuration directory. The usual previous-revision backup is retained too.
+- Import never starts applications. Review executable paths and launch arguments after importing from another computer. Only import configurations you trust; exports may contain private paths or arguments.
+
+The application configuration schema is unchanged. Existing v2.1 settings remain compatible.
 
 ## What's new in 2.1
 
@@ -104,7 +183,7 @@ Do not run two copies at a time. V2 prevents multiple copies in the same Windows
 
 ### PowerShell execution policy
 
-If Windows blocks the downloaded PowerShell files, inspect the scripts and unblock **all four `.ps1` files** via **Properties > Unblock**, if present.
+If Windows blocks the downloaded PowerShell files, inspect the scripts and unblock **all five `.ps1` files** via **Properties > Unblock**, if present.
 
 Alternatively, in PowerShell opened in the extracted folder:
 
@@ -213,6 +292,6 @@ Windows may suppress tray notifications; launch errors remain available on reope
 
 Run `Test-ProgramStarter.cmd` to perform PowerShell syntax checks and configuration/detection regression tests on Windows.
 
-Tests cover migration, memberships, the UAC re-entry guard, view preference round-trips, filtering, sorting and opt-in process metrics. They use a fresh temporary directory, simulated processes and no real application launches. They do not read or write your real configuration.
+Tests cover migration, memberships, the UAC re-entry guard, view preferences, filtering, sorting, opt-in process metrics, CLI selection, portable configuration and simulated single-instance command dispatch. They use a fresh temporary directory, simulated processes and no real application launches. They do not read or write your real configuration.
 
 For GUI testing, create temporary groups/profiles, add the same app to both, set different delays for each, run a profile with a missing test app, cancel a countdown, and check that the tray restoration works.
