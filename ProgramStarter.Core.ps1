@@ -7,13 +7,16 @@ function ConvertTo-MatchPath([string]$value) {
         return ([IO.Path]::GetFullPath($expanded)).TrimEnd('\')
     } catch { return '' }
 }
-function Get-ProcessSnapshot([string[]]$names) {
+function Get-ProcessSnapshot([string[]]$names, [switch]$AllPaths, [string[]]$pathNames) {
     foreach ($p in @(Get-SessionProcesses)) {
         try {
             $name = $p.ProcessName
             if ($null -ne $names -and $name -notin $names) { continue }
             $path = ''
-            try { if ($p.Path) { $path = ConvertTo-MatchPath $p.Path } } catch {}
+            # Access executable paths only for discovery or explicit path-based detection.
+            if ($AllPaths -or $name -in $pathNames) {
+                try { $candidate = $p.Path; if ($candidate) { $path = ConvertTo-MatchPath $candidate } } catch {}
+            }
             [pscustomobject]@{ name = $name; path = [string]$path }
         } catch {}
     }

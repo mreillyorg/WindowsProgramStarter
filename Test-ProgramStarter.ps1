@@ -99,6 +99,50 @@ try {
     Save-Config $empty
     $empty = Load-Config
     Assert-Equal $empty.programs.Count 0 'Empty configuration round-trip'
+    # Simulate reentry while a launch request is still executing. Import only
+    # the real queue wrapper, never the GUI or an actual program launch.
+    $tokens = $null; $parseErrors = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 'ProgramStarter.ps1'),[ref]$tokens,[ref]$parseErrors)
+    $wrapper = $ast.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Update-Queue' },$true)
+    . ([scriptblock]::Create($wrapper.Extent.Text))
+    $script:QueueTickActive = $false
+    $script:Queue = @{ cancelRequested = $false }
+    $script:Form = [pscustomobject]@{ IsDisposed = $false }
+    $script:QueueTimer = [pscustomobject]@{ Starts = 0; Stops = 0 }
+    $script:QueueTimer | Add-Member -MemberType ScriptMethod -Name Start -Value { $this.Starts++ }
+    $script:QueueTimer | Add-Member -MemberType ScriptMethod -Name Stop -Value { $this.Stops++ }
+    $script:StepCalls = 0
+    function Invoke-QueueStep {
+        $script:StepCalls++
+        # Model a nested timer callback during ShellExecute.
+        if ($script:StepCalls -eq 1) { Update-Queue }
+    }
+    Update-Queue
+    Assert-Equal $script:StepCalls 1 'Nested queue tick does not dispatch a duplicate launch'
+    Assert-Equal $script:QueueTimer.Stops 1 'Queue timer stopped during dispatch'
+    Assert-Equal $script:QueueTimer.Starts 1 'Queue timer restarted only after dispatch'
+    Assert-Equal $script:QueueTickActive $false 'Reentry guard released after dispatch'
+    $script:Queue = $null
+    Update-Queue
+    Assert-Equal $script:StepCalls 1 'Stale tick after queue completion ignored'
+
+    # A fake process whose executable path getter records when it is queried.
+    $script:PathReads = 0
+    $script:MockProcess = [pscustomobject]@{ ProcessName = 'demo' }
+    $script:MockProcess | Add-Member -MemberType ScriptProperty -Name Path -Value {
+        $script:PathReads++
+        return 'C:\A\demo.exe'
+    }
+    function Get-SessionProcesses { return $script:MockProcess }
+    $snapshot = @(Get-ProcessSnapshot -Names @('demo'))
+    Assert-Equal $snapshot.Count 1 'Filename-only snapshot includes matching process'
+    Assert-Equal $script:PathReads 0 'Filename-only monitoring never accesses executable path'
+    $snapshot = @(Get-ProcessSnapshot -Names @('demo') -PathNames @('demo'))
+    Assert-Equal $script:PathReads 1 'Path-based monitoring reads executable path'
+    Assert-Equal $snapshot[0].path 'C:\A\demo.exe' 'Path-based snapshot preserves executable path'
+    $snapshot = @(Get-ProcessSnapshot -AllPaths)
+    Assert-Equal $script:PathReads 2 'Discovery reads executable path'
+
     Write-Host "`nAll $script:Passed checks passed." -ForegroundColor Green
 } finally {
     if (Test-Path -LiteralPath $script:ConfigDir) { Remove-Item -LiteralPath $script:ConfigDir -Recurse -Force }

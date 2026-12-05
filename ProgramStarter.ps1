@@ -1,6 +1,6 @@
 ﻿#requires -Version 5.1
 <#
-Program Starter v2.0 - Windows PowerShell 5.1 / Windows 11
+Program Starter v2.0.1 - Windows PowerShell 5.1 / Windows 11
 Run with Windows PowerShell in STA mode. No administrator rights required.
 #>
 [CmdletBinding()]
@@ -25,6 +25,7 @@ $script:RebuildingList = $false
 $script:Pending = @{}
 $script:SessionId = (Get-Process -Id $PID).SessionId
 $script:Busy = $false
+$script:QueueTickActive = $false
 
 function Show-Error([string]$message) {
     [void][System.Windows.Forms.MessageBox]::Show($message, 'Program Starter', 'OK', 'Error')
@@ -107,7 +108,7 @@ function Show-ProcessPicker {
         } finally { $list.EndUpdate() }
     }
     $scan = {
-        $rows = foreach ($group in @(Get-ProcessSnapshot | Group-Object -Property name,path | Sort-Object Name)) {
+        $rows = foreach ($group in @(Get-ProcessSnapshot -AllPaths | Group-Object -Property name,path | Sort-Object Name)) {
             $p = $group.Group[0]
             [pscustomobject]@{ name = $p.name; count = $group.Count; path = $p.path }
         }
@@ -230,6 +231,20 @@ function Show-ProgramEditor($existing, $discovered) {
         if ($dialog.ShowDialog($script:Form) -eq 'OK') { return $state.result }
     } finally { $dialog.Dispose() }
 }
+function Write-LaunchLog([string]$eventName,$program) {
+    # Best-effort diagnostics: do not log arguments or paths (may contain secrets).
+    try {
+        [void][IO.Directory]::CreateDirectory($script:ConfigDir)
+        $log = Join-Path $script:ConfigDir 'launch.log'
+        if ([IO.File]::Exists($log) -and (Get-Item -LiteralPath $log).Length -gt 262144) {
+            Move-Item -LiteralPath $log -Destination ($log + '.bak') -Force
+        }
+        $safeName = ([string]$program.name) -replace '[\r\n\t]', ' '
+        $safeId = ([string]$program.id) -replace '[\r\n\t]', ' '
+        $line = "{0:o}  {1}  {2}  [{3}]" -f [datetime]::Now,$eventName,$safeName,$safeId
+        Add-Content -LiteralPath $log -Value $line -Encoding UTF8
+    } catch {}
+}
 function Start-Program($program) {
     $starter = Expand-PathValue $program.starter
     if (-not (Test-Path -LiteralPath $starter -PathType Leaf)) { throw "Starter file not found: $starter" }
@@ -247,8 +262,20 @@ function Start-Program($program) {
     } elseif ($arguments) {
         $options.ArgumentList = $arguments
     }
-    Start-Process @options
-    $script:Pending[(Get-DetectionKey $program)] = [datetime]::Now.AddSeconds(20)
+    # Mark the target as pending BEFORE entering ShellExecute/UAC, which may
+    # pump a nested Windows message loop. Never retry this call automatically.
+    $key = Get-DetectionKey $program
+    $script:Pending[$key] = [datetime]::MaxValue
+    Write-LaunchLog 'REQUEST' $program
+    try {
+        Start-Process @options
+        $script:Pending[$key] = [datetime]::Now.AddSeconds(60)
+        Write-LaunchLog 'RETURNED' $program
+    } catch {
+        $script:Pending.Remove($key)
+        Write-LaunchLog 'FAILED' $program
+        throw
+    }
 }
 
 function New-Flow {
@@ -285,7 +312,11 @@ function Get-VisiblePrograms {
 }
 function Update-Status {
     $snapshot = @()
-    if ($script:Programs.Count) { $snapshot = @(Get-ProcessSnapshot @($script:Programs | ForEach-Object { $_.process })) }
+    if ($script:Programs.Count) {
+        $names = @($script:Programs | ForEach-Object { $_.process })
+        $pathNames = @($script:Programs | Where-Object { $_.processPath } | ForEach-Object { $_.process })
+        $snapshot = @(Get-ProcessSnapshot -Names $names -PathNames $pathNames)
+    }
     $counts = @{ 'Running' = 0; 'Starting' = 0; 'Not running' = 0; 'Path unknown' = 0; 'Invalid path' = 0 }
     $statuses = @{}
     foreach ($p in $script:Programs) {
@@ -617,7 +648,28 @@ function Finish-Queue([bool]$cancelled) {
         $script:Tray.ShowBalloonTip(3000,'Program Starter',$script:Message.Text,'Info')
     }
 }
+function Request-CancelQueue {
+    if (-not $script:Queue) { return }
+    if ($script:QueueTickActive) {
+        $script:Queue.cancelRequested = $true
+        $script:Message.Text = 'Cancelling after the current launch request returns...'
+    } else { Finish-Queue $true }
+}
 function Update-Queue {
+    # Stop the timer AND guard against already queued/reentrant Tick events.
+    # ShellExecute may pump Windows messages while a UAC prompt is active.
+    if ($script:QueueTickActive -or -not $script:Queue) { return }
+    $script:QueueTickActive = $true
+    $script:QueueTimer.Stop()
+    try {
+        Invoke-QueueStep
+        if ($script:Queue -and $script:Queue.cancelRequested) { Finish-Queue $true }
+    } finally {
+        $script:QueueTickActive = $false
+        if ($script:Queue -and -not $script:Form.IsDisposed) { $script:QueueTimer.Start() }
+    }
+}
+function Invoke-QueueStep {
     $q = $script:Queue
     if (-not $q) { return }
     if ($q.index -ge $q.steps.Count) { Finish-Queue $false; return }
@@ -629,7 +681,9 @@ function Update-Queue {
             $script:Message.Text = "$($q.label): $($q.index + 1)/$($q.steps.Count) - $($p.name) in $remaining sec"
             return
         }
-        $status = Get-ProgramStatus $p @(Get-ProcessSnapshot @($p.process))
+        $pathNames = @()
+        if ($p.processPath) { $pathNames = @($p.process) }
+        $status = Get-ProgramStatus $p @(Get-ProcessSnapshot -Names @($p.process) -PathNames $pathNames)
         if ($status -ne 'Not running') {
             $q.skipped++
             if ($status -in @('Path unknown','Invalid path')) { $q.errors += "$($p.name): skipped because its process path could not be verified." }
@@ -648,15 +702,15 @@ function Update-Queue {
     } catch { $q.errors += "$($p.name): $($_.Exception.Message)" }
     $q.index++; $q.due = $null
     $script:Message.Text = "$($q.label): $($q.index)/$($q.steps.Count) processed."
-    if ($q.index -ge $q.steps.Count) { Finish-Queue $false }
+    if ($q.cancelRequested) { Finish-Queue $true }
+    elseif ($q.index -ge $q.steps.Count) { Finish-Queue $false }
 }
 function Begin-Queue($steps,[string]$label) {
     if ($script:Busy) { return }
     $steps = @($steps | Where-Object { $null -ne $_ })
     if (-not $steps.Count) { $script:Message.Text = 'No applications selected.'; return }
-    $script:Queue = @{ steps = $steps; label = $label; index = 0; due = $null; started = 0; skipped = 0; errors = @() }
+    $script:Queue = @{ steps = $steps; label = $label; index = 0; due = $null; cancelRequested = $false; started = 0; skipped = 0; errors = @() }
     Set-QueueBusy $true
-    $script:QueueTimer.Start()
     Update-Queue
 }
 function Invoke-StartPrograms([bool]$checkedOnly,[bool]$allGroups = $false) {
@@ -737,7 +791,7 @@ try {
 }
 
 $script:Form = New-Object Windows.Forms.Form
-$script:Form.Text = 'Program Starter 2.0'
+$script:Form.Text = 'Program Starter 2.0.1'
 $script:Form.Size = New-Object Drawing.Size(1210,710)
 $script:Form.MinimumSize = New-Object Drawing.Size(790,555)
 $script:Form.StartPosition = 'CenterScreen'
@@ -753,7 +807,7 @@ foreach ($style in @('AutoSize','AutoSize','AutoSize','AutoSize','AutoSize','Per
     else { [void]$main.RowStyles.Add((New-Object Windows.Forms.RowStyle('AutoSize'))) }
 }
 $script:Form.Controls.Add($main)
-$title = New-Label 'Program Starter 2.0'
+$title = New-Label 'Program Starter 2.0.1'
 $title.Font = New-Object Drawing.Font('Segoe UI',18,[Drawing.FontStyle]::Bold)
 $main.Controls.Add($title,0,0)
 $main.Controls.Add((New-Label 'Groups filter the application list; launch profiles run their own ordered list, regardless of the group filter.'),0,1)
@@ -789,7 +843,7 @@ $actions.Controls.Add((New-Button 'Tick missing' {
 }))
 $actions.Controls.Add((New-Button 'Untick all shown' { foreach ($item in $script:List.Items) { $item.Checked = $false } }))
 $actions.Controls.Add((New-Button 'Refresh' { Update-Status }))
-$script:CancelButton = New-Button 'Cancel launch queue' { Finish-Queue $true }
+$script:CancelButton = New-Button 'Cancel launch queue' { Request-CancelQueue }
 $script:CancelButton.Enabled = $false
 $actions.Controls.Add($script:CancelButton)
 $main.Controls.Add($actions,0,4)
@@ -905,7 +959,7 @@ $script:TrayRunAll.Add_Click({ if (-not $script:DialogOpen) { Invoke-StartProgra
 $script:TrayProfiles = New-Object Windows.Forms.ToolStripMenuItem('Run launch profile')
 $script:TrayCancel = New-Object Windows.Forms.ToolStripMenuItem('Cancel launch queue')
 $script:TrayCancel.Enabled = $false
-$script:TrayCancel.Add_Click({ Finish-Queue $true })
+$script:TrayCancel.Add_Click({ Request-CancelQueue })
 $exitItem = New-Object Windows.Forms.ToolStripMenuItem('Exit')
 $exitItem.Add_Click({ if (-not $script:DialogOpen) { $script:ExitRequested = $true; $script:Form.Close() } })
 foreach ($item in @($openItem,$script:TrayRunAll,$script:TrayProfiles,$script:TrayCancel,$exitItem)) {
@@ -927,7 +981,7 @@ $script:QueueTimer.Add_Tick({
 })
 $timer = New-Object Windows.Forms.Timer
 $timer.Interval = 2500
-$timer.Add_Tick({ try { Update-Status } catch { $script:Message.Text = 'Refresh failed: ' + $_.Exception.Message } })
+$timer.Add_Tick({ if ($script:QueueTickActive) { return }; try { Update-Status } catch { $script:Message.Text = 'Refresh failed: ' + $_.Exception.Message } })
 $script:Form.Add_Shown({
     Refresh-Filters '' '' $false
     $timer.Start()
@@ -941,6 +995,11 @@ $script:Form.Add_FormClosing({
     if (-not $script:ExitRequested -and $script:TrayMode -and $e.CloseReason -eq 'UserClosing') {
         $e.Cancel = $true
         Hide-MainWindow
+        return
+    }
+    if ($script:QueueTickActive -and $e.CloseReason -eq 'UserClosing') {
+        $e.Cancel = $true; $script:ExitRequested = $false
+        $script:Message.Text = 'Wait for the current launch request (including any UAC prompt) to finish before exiting.'
         return
     }
     if ($script:Busy -and $e.CloseReason -eq 'UserClosing') {

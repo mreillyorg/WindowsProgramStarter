@@ -1,4 +1,4 @@
-# Program Starter 2.0
+# Program Starter 2.0.1
 
 **Requirements:** Windows 11 / Windows PowerShell 5.1 (included with Windows).
 
@@ -10,6 +10,16 @@
    Alternatively, replace the old launcher and script with **all files** in the ZIP. The new `ProgramStarter.Core.ps1` file is required.
 3. Double-click `ProgramStarter.cmd`.
 4. Your original applications, filenames, launch commands, arguments, and working directories are retained. Migration happens on first startup. They initially appear under **All programs** and **Ungrouped**; no group or profile memberships are assumed.
+
+## Upgrade from 2.0
+
+Close Program Starter completely (including the tray icon) and replace the files. Your existing v2 configuration remains compatible.
+
+### UAC and slow-starting applications
+
+The launch queue is paused while a launch request is in progress. Pending status is reserved before invoking Windows, and the 60-second startup grace period begins when the request returns. Filename-only monitoring no longer reads executable paths. Monitoring does not restart closed apps.
+
+The local `launch.log` in the configuration folder records `REQUEST`, `RETURNED`, and `FAILED` events without starter paths or arguments. If multiple elevation prompts occur with only one request, examine whether the application or its starter is invoking elevation itself. Do not disable UAC.
 
 ## Configuration and backups
 
@@ -149,7 +159,7 @@ The tray icon is present whenever Program Starter is running.
 
 Detection is based on presence of a process, not readiness or responsiveness. A successful launch request does not guarantee the target is running.
 
-The existing 20-second launch cooldown prevents quick repeat launch requests against the same detection target. UAC prompts may appear for applications that require elevation.
+The existing 60-second launch cooldown prevents quick repeat launch requests against the same detection target. UAC prompts may appear for applications that require elevation.
 
 Windows may suppress tray notifications; launch errors remain available on reopening the window.
 
