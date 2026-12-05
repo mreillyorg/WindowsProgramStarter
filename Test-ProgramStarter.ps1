@@ -532,6 +532,67 @@ try {
     Assert-Equal $script:RestartCount 1 'Timeout never relaunches still-running process'
     Assert-Equal $script:FinishedStop.errors.Count 1 'Graceful close timeout recorded'
 
+    # Real WinForms regression for the appearance/group ownership exception.
+    # No application launches or visible form; only a disposable ListView.
+    Add-Type -AssemblyName System.Windows.Forms
+    Add-Type -AssemblyName System.Drawing
+    [Windows.Forms.Application]::EnableVisualStyles()
+    foreach ($name in @('Set-ItemValues','Reset-StatusGroups','Sync-List')) {
+        $definition=$ast.Find({param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name},$true)
+        . ([scriptblock]::Create($definition.Extent.Text))
+    }
+    function Get-VisibleRows { return $script:ThemeFixture }
+    function Get-AppIconKey($program) { return 'default' }
+    function Update-ViewSummary {}
+    $script:Form=New-Object Windows.Forms.Form
+    $script:List=New-Object Windows.Forms.ListView
+    $script:List.View='Details'
+    $script:List.CheckBoxes=$true
+    $script:List.Dock='Fill'
+    $script:Form.Controls.Add($script:List)
+    $script:Ui=New-UiPreferences
+    $script:Ui.groupByStatus=$true
+    $script:StatusGroups=@{}
+    $script:RebuildingList=$false
+    $script:CheckedIds=@{'fixture-battle'=$true}
+    foreach ($d in @(Get-ColumnDefinitions)) { [void]$script:List.Columns.Add($d.title,$d.width) }
+    $script:ThemeFixture=@(
+        [pscustomobject]@{id='fixture-battle';name='Battle Net';status='Running';uptime=$null;memory=$null;process='battle.exe';groups='Gaming';profiles='Evening';path='C:\Test\battle.exe';starter='C:\Test\battle.exe';program=[pscustomobject]@{id='fixture-battle'}},
+        [pscustomobject]@{id='fixture-other';name='Example';status='Not running';uptime=$null;memory=$null;process='example.exe';groups='';profiles='';path='';starter='';program=[pscustomobject]@{id='fixture-other'}}
+    )
+    try {
+        $null=$script:Form.Handle
+        $null=$script:List.Handle
+        Sync-List -Force
+        Assert-Equal $script:List.Items.Count 2 'Initial grouped list has two unique rows'
+        $original=$script:List.Items[0]
+        Sync-List
+        Assert-Equal ([object]::ReferenceEquals($original,$script:List.Items[0])) $true 'Ordinary grouped refresh does not reparent a hosted item'
+        foreach ($theme in @('Dark','Light','System','Dark','Light')) {
+            $old=$script:List.Items[0]
+            $script:Ui.theme=$theme
+            Sync-List -Force -ThemeChanged
+            Assert-Equal $script:List.Items.Count 2 "No duplicate rows after $theme appearance"
+            Assert-Equal ([object]::ReferenceEquals($old,$script:List.Items[0])) $false "Fresh row after $theme appearance"
+            Assert-Equal $script:List.Items[0].Group.Header 'Running' "Correct group after $theme appearance"
+            Assert-Equal $script:List.Items[0].Checked $true "Checkmark survives $theme appearance"
+        }
+        $script:ThemeFixture[0].status='Starting'
+        $old=$script:List.Items[0]
+        Sync-List
+        Assert-Equal $script:List.Items[0].Group.Header 'Starting' 'Status transition creates correct group'
+        Assert-Equal ([object]::ReferenceEquals($old,$script:List.Items[0])) $false 'Status change replaces rather than reparents row'
+        $script:Ui.groupByStatus=$false
+        Sync-List -Force
+        Assert-Equal ($null -eq $script:List.Items[0].Group) $true 'Grouping off leaves no stale group'
+        Assert-Equal $script:List.Groups.Count 0 'Grouping off clears groups'
+        $script:Ui.groupByStatus=$true
+        Sync-List -Force
+        Assert-Equal $script:List.Items[0].Group.Header 'Starting' 'Re-enable grouping without duplicate rows'
+        Assert-Equal $script:List.Items.Count 2 'No duplicates after toggling grouping'
+        Assert-Equal $script:List.Items[0].Checked $true 'Checkmark survives group rebuilds'
+    } finally { $script:Form.Dispose() }
+
     Write-Host "`nAll $script:Passed checks passed." -ForegroundColor Green
 } finally {
     if (Test-Path -LiteralPath $script:ConfigDir) { Remove-Item -LiteralPath $script:ConfigDir -Recurse -Force }

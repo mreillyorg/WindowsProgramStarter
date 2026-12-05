@@ -1,6 +1,6 @@
 ﻿#requires -Version 5.1
 <#
-Program Starter v2.4 - Windows PowerShell 5.1 / Windows 11
+Program Starter v2.4.1 - Windows PowerShell 5.1 / Windows 11
 Run with Windows PowerShell in STA mode. No administrator rights required.
 #>
 [CmdletBinding()]
@@ -402,17 +402,37 @@ function Set-ItemValues($item,$row) {
     $item.SubItems[8].Text = Format-Memory $row.memory
     $item.Tag = $row.program
     $item.ForeColor = Get-StatusColor $row.status
-    if ($script:Ui.groupByStatus) {
-        $item.Group = $script:StatusGroups[$row.status]
-    }
     $item.ToolTipText = "$($row.name)`nStatus: $($row.status)`nMonitored path: $($row.path)`nStarter: $($row.starter)"
 }
-function Sync-List([switch]$Force) {
+function Reset-StatusGroups {
+    # Called only with an empty Items collection. Never reuse a group from
+    # a previous native ListView handle or assign a group to a hosted row.
+    $script:List.Groups.Clear()
+    $script:StatusGroups = @{}
+    $script:List.ShowGroups = $script:Ui.groupByStatus
+    if ($script:Ui.groupByStatus) {
+        foreach ($status in @('Running','Starting','Not running','Path unknown','Invalid path')) {
+            $group = New-Object Windows.Forms.ListViewGroup($status)
+            [void]$script:List.Groups.Add($group)
+            $script:StatusGroups[$status] = $group
+        }
+    }
+}
+function Sync-List([switch]$Force,[switch]$ThemeChanged) {
     if ($script:RebuildingList -or -not $script:List) { return }
     $rows = @(Get-VisibleRows)
     $currentIds = @($script:List.Items | ForEach-Object { $_.Tag.id })
     $desiredIds = @($rows | ForEach-Object { $_.id })
-    $recreate = $Force -or (($currentIds -join '|') -cne ($desiredIds -join '|'))
+    $recreate = $Force -or $ThemeChanged -or ($script:List.ShowGroups -ne $script:Ui.groupByStatus) -or (($currentIds -join '|') -cne ($desiredIds -join '|'))
+    # A status transition requires a new detached item rather than reparenting
+    # an item already hosted by WinForms. Ordinary refreshes only update text.
+    if (-not $recreate -and $script:Ui.groupByStatus) {
+        for ($i=0; $i -lt $rows.Count; $i++) {
+            if (-not [object]::ReferenceEquals($script:List.Items[$i].Group,$script:StatusGroups[$rows[$i].status])) {
+                $recreate = $true; break
+            }
+        }
+    }
     $selectedId = if ($script:List.SelectedItems.Count) { $script:List.SelectedItems[0].Tag.id } else { '' }
     $topId = ''
     try { if ($script:List.TopItem) { $topId = $script:List.TopItem.Tag.id } } catch {}
@@ -420,13 +440,23 @@ function Sync-List([switch]$Force) {
     $script:List.BeginUpdate()
     try {
         if ($recreate) {
+            # Remove all hosted rows and their group ownership before changing
+            # GridLines/theme (which can recreate the native control handle).
             $script:List.Items.Clear()
+            $script:List.Groups.Clear()
+            if ($ThemeChanged) { Apply-Theme }
+            Reset-StatusGroups
             foreach ($row in $rows) {
                 $item = New-Object Windows.Forms.ListViewItem($row.name)
                 for ($i=1; $i -lt $script:List.Columns.Count; $i++) { [void]$item.SubItems.Add('') }
                 $item.ImageKey = Get-AppIconKey $row.program
                 Set-ItemValues $item $row
-                [void]$script:List.Items.Add($item)
+                if ($script:Ui.groupByStatus) {
+                    $item.Group = $script:StatusGroups[$row.status]
+                }
+                # Assign the group while detached, then host the item once.
+                if ($null -eq $item.ListView) { [void]$script:List.Items.Add($item) }
+                elseif (-not [object]::ReferenceEquals($item.ListView,$script:List)) { throw 'List item belongs to another control.' }
                 $item.Checked = $script:CheckedIds.ContainsKey($row.id)
                 if ($row.id -eq $selectedId) { $item.Selected = $true; $item.Focused = $true }
             }
@@ -509,8 +539,7 @@ function Reset-ViewPreferences {
     $script:Ui = New-UiPreferences
     $script:ThemeCombo.SelectedItem = $script:Ui.theme
     $script:GroupStatusCheck.Checked = $false
-    $script:List.ShowGroups = $false
-    Apply-Theme
+    Sync-List -Force -ThemeChanged
     Apply-Columns
     Update-Status -ForceRebuild
     Save-UiPreferences
@@ -1570,7 +1599,7 @@ try {
 $script:Ui = Read-UiPreferences
 $script:ColumnDefinitions = @(Get-ColumnDefinitions)
 $script:Form = New-Object Windows.Forms.Form
-$script:Form.Text = 'Program Starter 2.4'
+$script:Form.Text = 'Program Starter 2.4.1'
 $script:Form.Size = New-Object Drawing.Size(1240,780)
 $script:Form.MinimumSize = New-Object Drawing.Size(790,620)
 $script:Form.StartPosition = 'CenterScreen'
@@ -1588,7 +1617,7 @@ foreach ($style in @('AutoSize','AutoSize','AutoSize','AutoSize','AutoSize','Aut
     else { [void]$main.RowStyles.Add((New-Object Windows.Forms.RowStyle('AutoSize'))) }
 }
 $script:Form.Controls.Add($main)
-$title = New-Label 'Program Starter 2.4'
+$title = New-Label 'Program Starter 2.4.1'
 $title.Font = New-Object Drawing.Font('Segoe UI',18,[Drawing.FontStyle]::Bold)
 $main.Controls.Add($title,0,0)
 $main.Controls.Add((New-Label 'Groups, search and status filter the list. Launch profiles always use their own order and membership.'),0,1)
@@ -1671,12 +1700,7 @@ $script:ImageList.Images.Add('default',[Drawing.SystemIcons]::Application)
 $script:List.SmallImageList = $script:ImageList
 foreach ($d in $script:ColumnDefinitions) { [void]$script:List.Columns.Add($d.title,$d.width) }
 $script:StatusGroups = @{}
-foreach ($status in @('Running','Starting','Not running','Path unknown','Invalid path')) {
-    $group = New-Object Windows.Forms.ListViewGroup($status)
-    [void]$script:List.Groups.Add($group)
-    $script:StatusGroups[$status] = $group
-}
-$script:List.ShowGroups = $script:Ui.groupByStatus
+$script:List.ShowGroups = $false
 Apply-Columns
 $script:List.Add_ColumnClick({
     param($sender,$e)
@@ -1714,15 +1738,23 @@ $script:SearchBox.Add_TextChanged({ Sync-List })
 $script:StatusCombo.Add_SelectedIndexChanged({ Sync-List })
 $script:ThemeCombo.Add_SelectedIndexChanged({
     $script:Ui.theme=[string]$script:ThemeCombo.SelectedItem
-    Apply-Theme
-    Sync-List
-    Save-UiPreferences
+    try {
+        Sync-List -Force -ThemeChanged
+        Save-UiPreferences
+    } catch {
+        Write-LaunchLog 'UI_THEME_ERROR' $null $_.Exception.Message
+        Show-Error ("Could not update appearance: " + $_.Exception.Message)
+    }
 })
 $script:GroupStatusCheck.Add_CheckedChanged({
     $script:Ui.groupByStatus=$script:GroupStatusCheck.Checked
-    $script:List.ShowGroups=$script:Ui.groupByStatus
-    Sync-List -Force
-    Save-UiPreferences
+    try {
+        Sync-List -Force
+        Save-UiPreferences
+    } catch {
+        Write-LaunchLog 'UI_GROUP_ERROR' $null $_.Exception.Message
+        Show-Error ("Could not update status grouping: " + $_.Exception.Message)
+    }
 })
 
 $configuration = New-Flow

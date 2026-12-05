@@ -147,7 +147,7 @@ function Set-ControlTheme($control,[bool]$dark) {
               $control -is [Windows.Forms.ComboBox] -or $control -is [Windows.Forms.NumericUpDown] -or
               $control -is [Windows.Forms.CheckedListBox]) {
         $control.BackColor = $inputBg; $control.ForeColor = $fg
-        if ($control -is [Windows.Forms.ListView]) { $control.GridLines = -not $dark }
+        if ($control -is [Windows.Forms.ListView] -and $control.GridLines -ne (-not $dark)) { $control.GridLines = -not $dark }
     } else {
         $control.BackColor = $bg; $control.ForeColor = $fg
     }

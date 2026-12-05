@@ -1,37 +1,23 @@
-# Program Starter v2.4
+# Program Starter v2.4.1
 
-Application lifecycle management for Windows 11.
+Maintenance release for v2.4.
 
-## Added
+## Fixed
 
-- Both launchers prompt to restart an existing instance when opened without arguments, including hidden-console mode.
-- Graceful single-instance shutdown handshake: wait for the resident instance to exit before launching the replacement. Existing managed apps stay running.
-- Optional `-RestartIfRunning` for explicit command-line invocations. Unattended shortcuts, profile launches and check-only operations retain their existing behaviour.
-- Per-application lifecycle policies: stop timeout, stop/restart protection and watchdog eligibility.
-- Graceful stop and restart commands on application context menus.
-- Reverse-order profile shutdown with shared-app protection.
-- Opt-in session watchdog: monitor previously running apps and request recovery after sustained disappearance, with one attempt per running cycle and a three-request hourly cap.
-- Lifecycle and watchdog events in launch history.
+- Fix a WinForms list-item ownership exception when switching Appearance between System, Light and Dark while status grouping is enabled.
+- Rebuild detached rows and fresh status groups when applying theme changes or moving rows between status groups.
+- Avoid assigning groups to existing hosted rows during normal refreshes.
+- Retain application checkmarks, selected row and scroll position where available during rebuilds.
+- Capture appearance and status-group errors in the existing launch log instead of allowing an unhandled UI event exception.
 
-## Safety and compatibility
+## Compatibility
 
-- Stop uses normal window closure, never force-kills; exact executable paths are required. Ambiguous, inaccessible, protected and still-needed apps are skipped.
-- Restart of an app waits for verified process exit and uses the existing dependency-aware launch queue.
-- Restarting Program Starter is refused while a queue, modal dialog or startup grace period is active.
-- Watchdog is disabled on every new session and paused by configuration changes or deliberate stop/restart. The default launch behaviour and UAC protections remain unchanged.
-- For a resident v2.2/v2.3 instance, the new launcher prompts for manual tray exit because those releases lack the graceful-exit command.
-
-## Migration
-
-Configuration schema 4 automatically migrates v1–v3 configurations with versioned backups, preserving applications, launch policies, groups, profiles, delays, and interface preferences. New lifecycle features are opt-in. Import supports all four schema versions; exports include lifecycle policies.
-
-## Upgrade
-
-1. Extract all files, including the new lifecycle module.
-2. Fully exit the old instance or follow the launcher prompt.
-3. Start with either launcher (use the hidden one to avoid a persistent console).
-4. Optionally configure lifecycle policies.
+Configuration remains schema 4. No migration or settings reset is required when upgrading from v2.4. Launch policies, watchdog, graceful stop/restart, restart prompts and UAC safeguards are unchanged.
 
 ## Tests
 
-The included Windows regression suite adds schema migration, overlap/shared protection, watchdog rate limiting, restart acknowledgement, busy-instance rejection, and simulated graceful stop/restart tests. Windows GUI and real close/UAC behaviour require testing on Windows.
+Add a disposable WinForms ListView regression test covering repeated System/Light/Dark changes, status transitions, grouping toggles, row uniqueness and checkbox preservation. The test does not launch configured apps.
+
+## Upgrade
+
+Exit the existing instance (or follow the existing-instance restart prompt), replace all distribution files with v2.4.1 and start Program Starter again.

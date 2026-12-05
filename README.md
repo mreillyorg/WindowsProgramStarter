@@ -1,6 +1,12 @@
-# Program Starter 2.4
+# Program Starter 2.4.1
 
 **Requirements:** Windows 11 / Windows PowerShell 5.1 (included with Windows).
+
+## v2.4.1 maintenance update
+
+Fixes a WinForms list-item ownership exception when changing **Appearance** with status grouping enabled. Theme changes and group/status transitions now rebuild detached rows and fresh groups while retaining checkmarks and selection. Ordinary status refreshes update text without reassigning a hosted row to a group. Appearance/group errors are also recorded in the existing launch log.
+
+Upgrade from v2.4 by exiting the running instance and replacing all distribution files. No schema change or configuration reset is required.
 
 ## Upgrade from 1.0
 
@@ -408,7 +414,7 @@ Windows may suppress tray notifications; launch errors remain available on reope
 
 ## Optional tests
 
-Run `Test-ProgramStarter.cmd` to perform PowerShell syntax checks and configuration/detection regression tests on Windows.
+Run `Test-ProgramStarter.cmd` to perform PowerShell syntax checks and configuration/detection regression tests on Windows. The v2.4.1 suite also creates a disposable WinForms list control and exercises repeated theme toggles, group/status changes and checkbox preservation without launching any managed applications.
 
 Tests cover migration, memberships, the UAC re-entry guard, view preferences, filtering, sorting, opt-in process metrics, CLI selection, portable configuration and simulated single-instance command dispatch, v2/v3-to-v4 policy migration, dependency validation, opt-in window checks, bounded queue waits no repeated launch on readiness timeout, lifecycle protection, watchdog debounce and caps, restart acknowledgement and graceful-close queue simulation. They use a fresh temporary directory, simulated processes and no real application launches. They do not read or write your real configuration.
 
