@@ -8,6 +8,7 @@ function Normalize-ProcessName([string]$name) {
     return $name
 }
 function Expand-PathValue([string]$value) { return [Environment]::ExpandEnvironmentVariables($value.Trim()) }
+. (Join-Path $PSScriptRoot 'ProgramStarter.Launch.ps1')
 . (Join-Path $PSScriptRoot 'ProgramStarter.Core.ps1')
 . (Join-Path $PSScriptRoot 'ProgramStarter.UI.ps1')
 . (Join-Path $PSScriptRoot 'ProgramStarter.Automation.ps1')
@@ -27,7 +28,7 @@ function Assert-Rejected([scriptblock]$action,[string]$description) {
     Assert-Equal $rejected $true $description
 }
 try {
-    foreach ($file in @('ProgramStarter.ps1','ProgramStarter.Core.ps1','ProgramStarter.UI.ps1','ProgramStarter.Automation.ps1','Test-ProgramStarter.ps1')) {
+    foreach ($file in @('ProgramStarter.ps1','ProgramStarter.Core.ps1','ProgramStarter.Launch.ps1','ProgramStarter.UI.ps1','ProgramStarter.Automation.ps1','Test-ProgramStarter.ps1')) {
         $tokens = $null; $errors = $null
         [void][System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot $file),[ref]$tokens,[ref]$errors)
         Assert-Equal $errors.Count 0 "PowerShell syntax: $file"
@@ -37,7 +38,7 @@ try {
     [IO.File]::WriteAllText($script:ConfigPath,$legacy)
     $cfg = Load-Config
     Assert-Equal $script:Migrated $true 'Migration triggered'
-    Assert-Equal $cfg.version 2 'Migrated version'
+    Assert-Equal $cfg.version 3 'Migrated version'
     Assert-Equal $cfg.programs.Count 2 'All v1 entries retained'
     Assert-Equal $cfg.programs[0].id 'a' 'Original ID retained'
     Assert-Equal $cfg.programs[0].process 'demo' 'Filename normalized'
@@ -145,7 +146,7 @@ try {
     $snapshot = @(Get-ProcessSnapshot -AllPaths)
     Assert-Equal $script:PathReads 2 'Discovery reads executable path'
 
-    # UI settings are separate from the application's v2 config file.
+    # UI settings are separate from the application's configuration file.
     $script:UiPath = Join-Path $script:ConfigDir 'ui.json'
     $script:Ui = New-UiPreferences
     Assert-Equal $script:Ui.columns['uptime'].visible $false 'Uptime inspection opt-in'
@@ -307,6 +308,108 @@ try {
     $badRequest=New-MailboxRequest $spec
     $badRequest.action='execute-arbitrary'
     Assert-Rejected { Confirm-MailboxRequest $badRequest $badRequest.id ([datetime]::UtcNow) } 'Unsupported mailbox operation rejected'
+
+    # v2 -> v3 migration and launch policies; preserve membership and profile data.
+    $v2 = $fixture | Select-Object *
+    $v2.version=2
+    $v2.programs=@($fixture.programs | Select-Object * -ExcludeProperty launchPolicy)
+    $v2Json=ConvertTo-Json -InputObject $v2 -Depth 12
+    [IO.File]::WriteAllText($script:ConfigPath,$v2Json)
+    $migrated=Load-Config
+    Assert-Equal $migrated.version 3 'Version 2 migrated to schema 3'
+    Assert-Equal $script:MigratedFrom 2 'Migration identifies version 2'
+    Assert-Equal ([IO.File]::ReadAllText($script:ConfigPath + '.v2.bak')) $v2Json 'Exact original version 2 backup'
+    Assert-Equal $migrated.profiles[0].steps[1].delaySeconds 11 'Migration retains profile-specific delay'
+    Assert-Equal $migrated.programs[0].launchPolicy.startupGraceSeconds 60 'Default UAC grace preserved'
+    Assert-Equal $migrated.programs[0].launchPolicy.waitForReadiness $false 'Readiness wait is opt-in'
+    $a=$migrated.programs[0]; $b=$migrated.programs[1]
+    $a.launchPolicy.dependencies=@('b')
+    $a.launchPolicy.startupGraceSeconds=120
+    $b.launchPolicy.readinessMode='Tcp'; $b.launchPolicy.readinessTarget='8080'
+    Save-Config $migrated
+    $migrated=Load-Config
+    $a=$migrated.programs[0]; $b=$migrated.programs[1]
+    Assert-Equal $a.launchPolicy.dependencies[0] 'b' 'Dependency saved by stable ID'
+    Assert-Equal $a.launchPolicy.startupGraceSeconds 120 'Custom startup grace round-trip'
+    Assert-Equal $b.launchPolicy.readinessTarget '8080' 'TCP readiness target saved'
+    Export-PortableConfig $migrated $portable
+    Assert-Equal (Read-PortableConfig $portable).programs[0].launchPolicy.dependencies[0] 'b' 'Portable file includes dependencies'
+    $b.launchPolicy.dependencies=@('a')
+    Assert-Rejected { Save-Config $migrated } 'Dependency cycle rejected'
+    $b.launchPolicy.dependencies=@('b')
+    Assert-Rejected { Save-Config $migrated } 'Self dependency rejected'
+    $b.launchPolicy.dependencies=@('missing')
+    Assert-Rejected { Save-Config $migrated } 'Unknown dependency rejected'
+    $b.launchPolicy.dependencies=@()
+    $b.launchPolicy.readinessTarget='65536'
+    Assert-Rejected { Save-Config $migrated } 'Invalid TCP port rejected'
+    $b.launchPolicy.readinessTarget='8080'
+    $pruned=@(Remove-DanglingDependencies @($a))
+    Assert-Equal $pruned[0].launchPolicy.dependencies.Count 0 'Deleting a prerequisite removes reference'
+    Assert-Equal $a.launchPolicy.dependencies.Count 1 'Pruning does not mutate live policy'
+
+    # Opt-in window handle detection and exact-path correctness.
+    $script:WindowReads=0
+    $script:MockProcess | Add-Member -MemberType ScriptProperty -Name MainWindowHandle -Value {
+        $script:WindowReads++; return [IntPtr]1
+    }
+    $snapshot=@(Get-ProcessSnapshot -Names @('demo'))
+    Assert-Equal $script:WindowReads 0 'Routine monitoring does not inspect window handles'
+    $a.launchPolicy.readinessMode='Window'; $a.processPath='C:\A\demo.exe'
+    Assert-Equal (Test-ProgramReady $a) $true 'Ready when exact process owns a main window'
+    Assert-Equal $script:WindowReads 1 'Window handle inspected only during readiness check'
+    $a.processPath='C:\B\demo.exe'
+    Assert-Equal (Test-ProgramReady $a) $false 'Wrong executable path never satisfies readiness'
+    $a.processPath=''
+
+    # Exercise the actual queue state machine with mocked process status,
+    # readiness, launch, logging and UI. Never start a real process.
+    foreach ($name in @('Complete-QueueStep','Invoke-QueueStep','Get-ProgramById')) {
+        $definition=$ast.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name },$true)
+        . ([scriptblock]::Create($definition.Extent.Text))
+    }
+    $script:Programs=@($a,$b)
+    $script:Message=[pscustomobject]@{Text=''}
+    $script:List=[pscustomobject]@{Items=@()}
+    $script:CheckedIds=@{}
+    $script:LaunchCount=0; $script:Ready=$false; $script:Events=@()
+    function Start-Program($program) { $script:LaunchCount++ }
+    function Get-LaunchProcessStatus($program) { return 'Not running' }
+    function Test-ProgramReady($program) { return $script:Ready }
+    function Write-LaunchLog($eventName,$program,$detail) { $script:Events+=@($eventName) }
+    function Finish-Queue([bool]$cancelled) { $script:Finished=$true }
+    function New-TestQueue($p) {
+        $script:Finished=$false
+        $script:Queue=@{steps=@([pscustomobject]@{program=$p;delaySeconds=0});label='Test';index=0;due=$null;phase='Gate';dependencyDeadline=$null;readinessDeadline=$null;cancelRequested=$false;started=0;skipped=0;errors=@()}
+    }
+    $a.launchPolicy.waitForReadiness=$true
+    New-TestQueue $a
+    Invoke-QueueStep
+    Assert-Equal $script:LaunchCount 0 'Prerequisite blocks launch'
+    $script:Queue.dependencyDeadline=[datetime]::UtcNow.AddSeconds(-1)
+    Invoke-QueueStep
+    Assert-Equal $script:Queue.skipped 1 'Dependency timeout skips application'
+    Assert-Equal $script:Finished $true 'Queue advances after dependency timeout'
+    New-TestQueue $a
+    $script:Ready=$true
+    Invoke-QueueStep
+    Assert-Equal $script:LaunchCount 1 'Ready dependency permits one launch'
+    Assert-Equal $script:Queue.phase 'Readiness' 'Queue enters readiness phase'
+    $script:Ready=$false
+    Invoke-QueueStep
+    Invoke-QueueStep
+    Assert-Equal $script:LaunchCount 1 'Repeated readiness checks never relaunch'
+    $script:Queue.readinessDeadline=[datetime]::UtcNow.AddSeconds(-1)
+    Invoke-QueueStep
+    Assert-Equal $script:Queue.errors.Count 1 'Readiness timeout recorded'
+    Assert-Equal $script:Finished $true 'Queue advances on readiness timeout'
+    Assert-Equal ('READINESS_TIMEOUT' -in $script:Events) $true 'Timeout diagnostic recorded'
+    New-TestQueue $a
+    $script:Ready=$true
+    Invoke-QueueStep
+    Invoke-QueueStep
+    Assert-Equal $script:Finished $true 'Readiness success advances queue'
+    Assert-Equal $script:LaunchCount 2 'New explicit queue launches once'
 
     Write-Host "`nAll $script:Passed checks passed." -ForegroundColor Green
 } finally {

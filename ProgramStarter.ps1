@@ -1,6 +1,6 @@
 ﻿#requires -Version 5.1
 <#
-Program Starter v2.2 - Windows PowerShell 5.1 / Windows 11
+Program Starter v2.3 - Windows PowerShell 5.1 / Windows 11
 Run with Windows PowerShell in STA mode. No administrator rights required.
 #>
 [CmdletBinding()]
@@ -66,6 +66,7 @@ function Get-SessionProcesses {
     }
 }
 # Configuration and detection logic is kept separate from the GUI for testing.
+. (Join-Path $PSScriptRoot 'ProgramStarter.Launch.ps1')
 . (Join-Path $PSScriptRoot 'ProgramStarter.Core.ps1')
 . (Join-Path $PSScriptRoot 'ProgramStarter.UI.ps1')
 . (Join-Path $PSScriptRoot 'ProgramStarter.Automation.ps1')
@@ -250,6 +251,7 @@ function Show-ProgramEditor($existing, $discovered) {
             $state.result = [pscustomobject]@{
                 id = $id; name = $name; process = $process; starter = $starter
                 arguments = $fields.arguments.Text; workingDirectory = $working; processPath = $processPath
+                launchPolicy = if ($existing) { $existing.launchPolicy } else { New-LaunchPolicy }
             }
             $dialog.DialogResult = 'OK'; $dialog.Close()
         } catch { Show-Error $_.Exception.Message }
@@ -262,7 +264,7 @@ function Show-ProgramEditor($existing, $discovered) {
         if ($dialog.ShowDialog($script:Form) -eq 'OK') { return $state.result }
     } finally { $dialog.Dispose() }
 }
-function Write-LaunchLog([string]$eventName,$program) {
+function Write-LaunchLog([string]$eventName,$program,[string]$detail = '') {
     # Best-effort diagnostics: do not log arguments or paths (may contain secrets).
     try {
         [void][IO.Directory]::CreateDirectory($script:ConfigDir)
@@ -273,6 +275,7 @@ function Write-LaunchLog([string]$eventName,$program) {
         $safeName = ([string]$program.name) -replace '[\r\n\t]', ' '
         $safeId = ([string]$program.id) -replace '[\r\n\t]', ' '
         $line = "{0:o}  {1}  {2}  [{3}]" -f [datetime]::Now,$eventName,$safeName,$safeId
+        if ($detail) { $line += '  ' + ($detail -replace '[\r\n\t]', ' ') }
         Add-Content -LiteralPath $log -Value $line -Encoding UTF8
     } catch {}
 }
@@ -300,7 +303,7 @@ function Start-Program($program) {
     Write-LaunchLog 'REQUEST' $program
     try {
         Start-Process @options
-        $script:Pending[$key] = [datetime]::Now.AddSeconds(60)
+        $script:Pending[$key] = [datetime]::Now.AddSeconds($program.launchPolicy.startupGraceSeconds)
         Write-LaunchLog 'RETURNED' $program
     } catch {
         $script:Pending.Remove($key)
@@ -533,7 +536,7 @@ function Commit-Config($programs,$groups,$profiles,[bool]$tray,[string]$groupId 
     if (-not $groupId) { $groupId = (Get-SelectedGroup).id }
     if (-not $profileId) { $profileId = (Get-SelectedProfile).id }
     try {
-        $config = New-Config $programs $groups $profiles $tray
+        $config = Convert-Config (New-Config $programs $groups $profiles $tray)
         Save-Config $config
     } catch { Show-Error ("Could not save configuration: " + $_.Exception.Message); return $false }
     $script:Programs = @($config.programs)
@@ -548,6 +551,7 @@ function Commit-Config($programs,$groups,$profiles,[bool]$tray,[string]$groupId 
     return $true
 }
 function Commit-Programs($newPrograms) {
+    $newPrograms = @(Remove-DanglingDependencies $newPrograms)
     $memberships = Remove-DanglingMemberships $newPrograms $script:Groups $script:Profiles
     [void](Commit-Config $newPrograms $memberships.groups $memberships.profiles $script:TrayMode)
 }
@@ -555,6 +559,138 @@ function Get-SelectedProgram {
     if ($script:List.SelectedItems.Count -eq 1) { return $script:List.SelectedItems[0].Tag }
     Show-Error 'Highlight a program row first.'
 }
+function Show-LaunchPolicyEditor($program) {
+    $dialog = New-Object Windows.Forms.Form
+    $dialog.Text = "Launch policy - $($program.name)"
+    $dialog.Size = New-Object Drawing.Size(760,650)
+    $dialog.MinimumSize = New-Object Drawing.Size(620,580)
+    $dialog.StartPosition = 'CenterParent'; $dialog.Font = $script:Form.Font
+    $layout = New-Object Windows.Forms.TableLayoutPanel
+    $layout.Dock = 'Fill'; $layout.Padding = New-Object Windows.Forms.Padding(12)
+    $layout.ColumnCount = 2; $layout.RowCount = 10
+    [void]$layout.ColumnStyles.Add((New-Object Windows.Forms.ColumnStyle('AutoSize')))
+    [void]$layout.ColumnStyles.Add((New-Object Windows.Forms.ColumnStyle('Percent',100)))
+    foreach ($i in 0..9) {
+        $style = if ($i -eq 7) { New-Object Windows.Forms.RowStyle('Percent',100) } else { New-Object Windows.Forms.RowStyle('AutoSize') }
+        [void]$layout.RowStyles.Add($style)
+    }
+    $dialog.Controls.Add($layout)
+    $policy = $program.launchPolicy
+    $numbers = @{}
+    $keys = @('startupGraceSeconds','dependencyTimeoutSeconds','readinessTimeoutSeconds')
+    $labels = @('Startup grace (seconds)','Dependency timeout (seconds)','Readiness timeout (seconds)')
+    for ($i=0; $i -lt 3; $i++) {
+        $number = New-Object Windows.Forms.NumericUpDown
+        $number.Minimum=1; $number.Maximum=3600; $number.Value=$policy.($keys[$i]); $number.Width=100
+        $numbers[$keys[$i]] = $number
+        $layout.Controls.Add((New-Label $labels[$i]),0,$i); $layout.Controls.Add($number,1,$i)
+    }
+    $mode = New-Combo
+    $modes = @('Process','Window','Service','Tcp','File')
+    foreach ($item in @('Process running','Main window available','Windows service running','Local TCP port accepting connections','Local file/folder exists')) { [void]$mode.Items.Add($item) }
+    $mode.Width=340; $mode.SelectedIndex=[array]::IndexOf($modes,[string]$policy.readinessMode)
+    $layout.Controls.Add((New-Label 'Readiness condition'),0,3); $layout.Controls.Add($mode,1,3)
+    $target = New-Object Windows.Forms.TextBox
+    $target.Dock='Fill'; $target.Text=$policy.readinessTarget
+    $targetLabel = New-Label 'Condition target'
+    $layout.Controls.Add($targetLabel,0,4); $layout.Controls.Add($target,1,4)
+    $updateTarget = {
+        $target.Enabled = $mode.SelectedIndex -ge 2
+        $targetLabel.Text = @('Not required','Not required','Exact service name','IPv4 loopback port','Full local file/folder path')[$mode.SelectedIndex]
+    }
+    $mode.Add_SelectedIndexChanged($updateTarget)
+    & $updateTarget
+    $wait = New-Object Windows.Forms.CheckBox
+    $wait.AutoSize=$true; $wait.Text='Wait for readiness before continuing the queue'
+    $wait.Checked=$policy.waitForReadiness
+    $layout.Controls.Add($wait,0,5); $layout.SetColumnSpan($wait,2)
+    $caption = New-Label 'Prerequisites (must already be ready before this application is launched):'
+    $layout.Controls.Add($caption,0,6); $layout.SetColumnSpan($caption,2)
+    $list = New-Object Windows.Forms.CheckedListBox
+    $list.Dock='Fill'; $list.CheckOnClick=$true; $list.HorizontalScrollbar=$true
+    $choices = @($script:Programs | Where-Object { $_.id -ne $program.id } | Sort-Object name,id)
+    foreach ($choice in $choices) {
+        [void]$list.Items.Add("$($choice.name) [$($choice.process).exe]",($choice.id -in $policy.dependencies))
+    }
+    $layout.Controls.Add($list,0,7); $layout.SetColumnSpan($list,2)
+    $hint = New-Label "Readiness always requires the monitored process to be running. Dependencies use their own readiness conditions.`nPut prerequisites before this app in each profile, or run them separately. No automatic retries or launches.`nThe grace period prevents repeated launch requests; keep it generous for UAC or slow applications."
+    $hint.MaximumSize=New-Object Drawing.Size(590,0)
+    $layout.Controls.Add($hint,0,8); $layout.SetColumnSpan($hint,2)
+    $bottom=New-Flow; $bottom.FlowDirection='RightToLeft'
+    $layout.Controls.Add($bottom,0,9); $layout.SetColumnSpan($bottom,2)
+    $result=@{ program=$null }
+    $save=New-Button 'Save' {
+        try {
+            $newPolicy = New-LaunchPolicy
+            foreach ($key in $keys) { $newPolicy.$key=[int]$numbers[$key].Value }
+            $newPolicy.readinessMode=$modes[$mode.SelectedIndex]
+            $newPolicy.readinessTarget=$target.Text
+            $newPolicy.waitForReadiness=$wait.Checked
+            $newPolicy.dependencies=@(foreach ($index in $list.CheckedIndices) { $choices[$index].id })
+            $copy=$program | Select-Object *
+            $copy.launchPolicy=Convert-LaunchPolicy $newPolicy
+            $candidate=@($script:Programs | ForEach-Object { if ($_.id -eq $copy.id) { $copy } else { $_ } })
+            Assert-LaunchDependencies $candidate
+            $result.program=$copy
+            $dialog.DialogResult='OK'; $dialog.Close()
+        } catch { Show-Error $_.Exception.Message }
+    }
+    $cancel=New-Button 'Cancel' { $dialog.DialogResult='Cancel'; $dialog.Close() }
+    $bottom.Controls.Add($cancel); $bottom.Controls.Add($save)
+    $dialog.AcceptButton=$save; $dialog.CancelButton=$cancel
+    try {
+        try { Set-ControlTheme $dialog $script:Dark } catch {}
+        if ($dialog.ShowDialog($script:Form) -eq 'OK') { return $result.program }
+    } finally { $dialog.Dispose() }
+}
+function Edit-LaunchPolicy {
+    if ($script:Busy -or $script:DialogOpen) { return }
+    $old=Get-SelectedProgram
+    if (-not $old) { return }
+    $script:DialogOpen=$true
+    try {
+        $new=Show-LaunchPolicyEditor $old
+        if ($new) { Commit-Programs @($script:Programs | ForEach-Object { if ($_.id -eq $new.id) { $new } else { $_ } }) }
+    } finally { $script:DialogOpen=$false }
+}
+function Show-LaunchHistory {
+    if ($script:DialogOpen) { return }
+    $script:DialogOpen=$true
+    $dialog=New-Object Windows.Forms.Form
+    $dialog.Text='Launch history (last 250 events)'
+    $dialog.Size=New-Object Drawing.Size(900,550)
+    $dialog.StartPosition='CenterParent'; $dialog.Font=$script:Form.Font
+    $layout=New-Object Windows.Forms.TableLayoutPanel
+    $layout.Dock='Fill'; $layout.RowCount=2; $layout.ColumnCount=1
+    [void]$layout.RowStyles.Add((New-Object Windows.Forms.RowStyle('Percent',100)))
+    [void]$layout.RowStyles.Add((New-Object Windows.Forms.RowStyle('AutoSize')))
+    $dialog.Controls.Add($layout)
+    $box=New-Object Windows.Forms.TextBox
+    $box.Multiline=$true; $box.ReadOnly=$true; $box.WordWrap=$false; $box.ScrollBars='Both'; $box.Dock='Fill'
+    $box.Font=New-Object Drawing.Font('Consolas',10)
+    $layout.Controls.Add($box,0,0)
+    $refresh={
+        try {
+            $file=Join-Path $script:ConfigDir 'launch.log'
+            $lines=@(foreach ($path in @(($file+'.bak'),$file)) {
+                if (Test-Path -LiteralPath $path) { Get-Content -LiteralPath $path -Tail 250 -Encoding UTF8 }
+            })
+            $box.Lines=[string[]]@($lines | Select-Object -Last 250)
+            if (-not $box.Text) { $box.Text='No launch events recorded yet.' }
+            $box.SelectionStart=$box.Text.Length; $box.ScrollToCaret()
+        } catch { $box.Text='Could not read launch history.' }
+    }
+    $buttons=New-Flow
+    $buttons.Controls.Add((New-Button 'Refresh' $refresh))
+    $buttons.Controls.Add((New-Button 'Close' { $dialog.Close() }))
+    $layout.Controls.Add($buttons,0,1)
+    try {
+        & $refresh
+        try { Set-ControlTheme $dialog $script:Dark } catch {}
+        [void]$dialog.ShowDialog($script:Form)
+    } finally { $dialog.Dispose(); $script:DialogOpen=$false }
+}
+
 function Show-CollectionEditor($existing,[bool]$isProfile) {
     $dialog = New-Object Windows.Forms.Form
     $kind = if ($isProfile) { 'launch profile' } else { 'program group' }
@@ -780,6 +916,7 @@ function Finish-Queue([bool]$cancelled) {
     if (-not $script:Queue) { return }
     $q = $script:Queue
     $script:Queue = $null
+    Write-LaunchLog $(if ($cancelled) { 'QUEUE_CANCEL' } else { 'QUEUE_COMPLETE' }) $null
     $script:QueueTimer.Stop()
     Set-QueueBusy $false
     $prefix = if ($cancelled) { 'Cancelled' } else { 'Finished' }
@@ -816,47 +953,104 @@ function Update-Queue {
         if ($script:Queue -and -not $script:Form.IsDisposed) { $script:QueueTimer.Start() }
     }
 }
+function Complete-QueueStep($q) {
+    $q.index++; $q.due = $null; $q.dependencyDeadline = $null
+    $q.readinessDeadline = $null; $q.phase = 'Gate'
+    $script:Message.Text = "$($q.label): $($q.index)/$($q.steps.Count) processed."
+    if ($q.cancelRequested) { Finish-Queue $true }
+    elseif ($q.index -ge $q.steps.Count) { Finish-Queue $false }
+}
 function Invoke-QueueStep {
     $q = $script:Queue
     if (-not $q) { return }
     if ($q.index -ge $q.steps.Count) { Finish-Queue $false; return }
     $step = $q.steps[$q.index]
     $p = $step.program
+    $policy = $p.launchPolicy
     try {
-        if ($null -ne $q.due -and [datetime]::Now -lt $q.due) {
-            $remaining = [math]::Ceiling(($q.due - [datetime]::Now).TotalSeconds)
+        # Once a launch has returned, this phase never calls Start-Program again.
+        if ($q.phase -eq 'Readiness') {
+            if (Test-ProgramReady $p) {
+                Write-LaunchLog 'READY' $p
+            } elseif ([datetime]::UtcNow -ge $q.readinessDeadline) {
+                Write-LaunchLog 'READINESS_TIMEOUT' $p $policy.readinessMode
+                $q.errors += "$($p.name): readiness check timed out; no automatic retry."
+            } else {
+                $remaining = [math]::Ceiling(($q.readinessDeadline - [datetime]::UtcNow).TotalSeconds)
+                $script:Message.Text = "$($q.label): waiting for $($p.name) readiness ($remaining sec)"
+                return
+            }
+            Complete-QueueStep $q
+            return
+        }
+        if ($null -ne $q.due -and [datetime]::UtcNow -lt $q.due) {
+            $remaining = [math]::Ceiling(($q.due - [datetime]::UtcNow).TotalSeconds)
             $script:Message.Text = "$($q.label): $($q.index + 1)/$($q.steps.Count) - $($p.name) in $remaining sec"
             return
         }
-        $pathNames = @()
-        if ($p.processPath) { $pathNames = @($p.process) }
-        $status = Get-ProgramStatus $p @(Get-ProcessSnapshot -Names @($p.process) -PathNames $pathNames)
+        $status = Get-LaunchProcessStatus $p
         if ($status -ne 'Not running') {
             $q.skipped++
+            Write-LaunchLog ('SKIP_' + ($status.ToUpperInvariant() -replace ' ','_')) $p
             if ($status -in @('Path unknown','Invalid path')) { $q.errors += "$($p.name): skipped because its process path could not be verified." }
-        } else {
-            if ($null -eq $q.due) { $q.due = [datetime]::Now.AddSeconds($step.delaySeconds) }
-            if ([datetime]::Now -lt $q.due) {
-                $remaining = [math]::Ceiling(($q.due - [datetime]::Now).TotalSeconds)
-                $script:Message.Text = "$($q.label): $($q.index + 1)/$($q.steps.Count) - $($p.name) in $remaining sec"
+            elseif ($policy.waitForReadiness) {
+                $q.phase = 'Readiness'
+                $q.readinessDeadline = [datetime]::UtcNow.AddSeconds($policy.readinessTimeoutSeconds)
+                Write-LaunchLog 'READINESS_WAIT' $p $policy.readinessMode
                 return
             }
+        } else {
+            # Dependencies must already be ready; never launch an unselected app
+            # or reorder the user's profile. Check again after its launch delay.
+            $blocked = $null
+            foreach ($id in $policy.dependencies) {
+                $dependency = Get-ProgramById $id
+                if (-not $dependency -or -not (Test-ProgramReady $dependency)) { $blocked = $id; break }
+            }
+            if ($blocked) {
+                $dependencyName = if ($dependency) { $dependency.name } else { $blocked }
+                if ($null -eq $q.dependencyDeadline) {
+                    $q.dependencyDeadline = [datetime]::UtcNow.AddSeconds($policy.dependencyTimeoutSeconds)
+                    Write-LaunchLog 'DEPENDENCY_WAIT' $p ('prerequisite: ' + $dependencyName)
+                }
+                if ([datetime]::UtcNow -ge $q.dependencyDeadline) {
+                    Write-LaunchLog 'DEPENDENCY_TIMEOUT' $p ('prerequisite: ' + $dependencyName)
+                    $q.errors += "$($p.name): prerequisite '$dependencyName' was not ready. Skipped."
+                    $q.skipped++
+                    Complete-QueueStep $q
+                    return
+                }
+                $remaining = [math]::Ceiling(($q.dependencyDeadline - [datetime]::UtcNow).TotalSeconds)
+                $script:Message.Text = "$($q.label): $($p.name) needs $dependencyName ($remaining sec)"
+                return
+            }
+            if ($null -ne $q.dependencyDeadline) { Write-LaunchLog 'DEPENDENCIES_READY' $p }
+            $q.dependencyDeadline = $null
+            if ($null -eq $q.due) { $q.due = [datetime]::UtcNow.AddSeconds($step.delaySeconds) }
+            if ([datetime]::UtcNow -lt $q.due) { return }
             Start-Program $p
             $q.started++
             $script:CheckedIds.Remove($p.id)
             foreach ($row in $script:List.Items) { if ($row.Tag.id -eq $p.id) { $row.Checked = $false } }
+            if ($policy.waitForReadiness) {
+                $q.phase = 'Readiness'
+                $q.readinessDeadline = [datetime]::UtcNow.AddSeconds($policy.readinessTimeoutSeconds)
+                Write-LaunchLog 'READINESS_WAIT' $p $policy.readinessMode
+                return
+            }
         }
-    } catch { $q.errors += "$($p.name): $($_.Exception.Message)" }
-    $q.index++; $q.due = $null
-    $script:Message.Text = "$($q.label): $($q.index)/$($q.steps.Count) processed."
-    if ($q.cancelRequested) { Finish-Queue $true }
-    elseif ($q.index -ge $q.steps.Count) { Finish-Queue $false }
+    } catch {
+        Write-LaunchLog 'STEP_ERROR' $p
+        $q.errors += "$($p.name): $($_.Exception.Message)"
+    }
+    Complete-QueueStep $q
 }
 function Begin-Queue($steps,[string]$label) {
     if ($script:Busy) { return }
     $steps = @($steps | Where-Object { $null -ne $_ })
     if (-not $steps.Count) { $script:Message.Text = 'No applications selected.'; return }
-    $script:Queue = @{ steps = $steps; label = $label; index = 0; due = $null; cancelRequested = $false; started = 0; skipped = 0; errors = @() }
+    $script:Queue = @{ steps = $steps; label = $label; index = 0; due = $null; phase = 'Gate'; dependencyDeadline = $null; readinessDeadline = $null; cancelRequested = $false; started = 0; skipped = 0; errors = @() }
+    Write-LaunchLog 'QUEUE_BEGIN' $null
     Set-QueueBusy $true
     Update-Queue
 }
@@ -1151,7 +1345,7 @@ try {
 $script:Ui = Read-UiPreferences
 $script:ColumnDefinitions = @(Get-ColumnDefinitions)
 $script:Form = New-Object Windows.Forms.Form
-$script:Form.Text = 'Program Starter 2.2'
+$script:Form.Text = 'Program Starter 2.3'
 $script:Form.Size = New-Object Drawing.Size(1240,780)
 $script:Form.MinimumSize = New-Object Drawing.Size(790,620)
 $script:Form.StartPosition = 'CenterScreen'
@@ -1169,7 +1363,7 @@ foreach ($style in @('AutoSize','AutoSize','AutoSize','AutoSize','AutoSize','Aut
     else { [void]$main.RowStyles.Add((New-Object Windows.Forms.RowStyle('AutoSize'))) }
 }
 $script:Form.Controls.Add($main)
-$title = New-Label 'Program Starter 2.2'
+$title = New-Label 'Program Starter 2.3'
 $title.Font = New-Object Drawing.Font('Segoe UI',18,[Drawing.FontStyle]::Bold)
 $main.Controls.Add($title,0,0)
 $main.Controls.Add((New-Label 'Groups, search and status filter the list. Launch profiles always use their own order and membership.'),0,1)
@@ -1334,6 +1528,7 @@ $edit = {
 }
 $script:EditProgramButton = New-Button 'Edit selected...' $edit
 $configuration.Controls.Add($script:EditProgramButton)
+$configuration.Controls.Add((New-Button 'Launch policy...' { Edit-LaunchPolicy }))
 $script:List.Add_DoubleClick($edit)
 $script:MembershipButton = New-Button 'Memberships...' {
     $old = Get-SelectedProgram
@@ -1351,7 +1546,7 @@ $script:RemoveProgramButton = New-Button 'Remove selected' {
     if ($old) {
         $script:DialogOpen = $true
         try {
-            if ([Windows.Forms.MessageBox]::Show("Remove '$($old.name)' from the list and all memberships? This will not stop or uninstall it.",'Remove program','YesNo','Question') -eq 'Yes') {
+            if ([Windows.Forms.MessageBox]::Show("Remove '$($old.name)' from the list, all memberships and launch dependencies? This will not stop or uninstall it.",'Remove program','YesNo','Question') -eq 'Yes') {
                 Commit-Programs @($script:Programs | Where-Object { $_.id -ne $old.id })
             }
         } finally { $script:DialogOpen = $false }
@@ -1376,6 +1571,8 @@ $tickRow = New-Object Windows.Forms.ToolStripMenuItem('Toggle checkbox')
 $tickRow.Add_Click({ if ($script:List.SelectedItems.Count -eq 1) { $r=$script:List.SelectedItems[0]; $r.Checked = -not $r.Checked } })
 $editRow = New-Object Windows.Forms.ToolStripMenuItem('Edit application...')
 $editRow.Add_Click({ if (-not $script:Busy) { $script:EditProgramButton.PerformClick() } })
+$policyRow = New-Object Windows.Forms.ToolStripMenuItem('Launch policy...')
+$policyRow.Add_Click({ Edit-LaunchPolicy })
 $membershipRow = New-Object Windows.Forms.ToolStripMenuItem('Memberships...')
 $membershipRow.Add_Click({ if (-not $script:Busy) { $script:MembershipButton.PerformClick() } })
 $removeRow = New-Object Windows.Forms.ToolStripMenuItem('Remove application...')
@@ -1393,7 +1590,7 @@ $copyMonitor.Add_Click({
         if ($path) { try { [Windows.Forms.Clipboard]::SetText($path) } catch { Show-Error $_.Exception.Message } }
     }
 })
-foreach ($item in @($runRow,$tickRow,(New-Object Windows.Forms.ToolStripSeparator),$editRow,$membershipRow,$removeRow,(New-Object Windows.Forms.ToolStripSeparator),$copyStarter,$copyMonitor)) {
+foreach ($item in @($runRow,$tickRow,(New-Object Windows.Forms.ToolStripSeparator),$editRow,$policyRow,$membershipRow,$removeRow,(New-Object Windows.Forms.ToolStripSeparator),$copyStarter,$copyMonitor)) {
     [void]$script:RowMenu.Items.Add($item)
 }
 $script:List.ContextMenuStrip=$script:RowMenu
@@ -1410,7 +1607,7 @@ $script:RowMenu.Add_Opening({
     if ($script:List.SelectedItems.Count -ne 1) { $e.Cancel=$true; return }
     $row=$script:List.SelectedItems[0]
     $runRow.Enabled=(-not $script:Busy -and $row.SubItems[1].Text -eq 'Not running')
-    foreach ($item in @($editRow,$membershipRow,$removeRow)) { $item.Enabled=-not $script:Busy }
+    foreach ($item in @($editRow,$policyRow,$membershipRow,$removeRow)) { $item.Enabled=-not $script:Busy }
     $copyMonitor.Enabled=[bool]$row.Tag.processPath
 })
 
@@ -1419,6 +1616,7 @@ $script:TrayCheck = New-Object Windows.Forms.CheckBox
 $script:TrayCheck.Text = 'Minimize and close to system tray'
 $script:TrayCheck.AutoSize = $true; $script:TrayCheck.Padding = New-Object Windows.Forms.Padding(4,7,4,4)
 $trayPanel.Controls.Add($script:TrayCheck)
+$trayPanel.Controls.Add((New-Button 'Launch history...' { Show-LaunchHistory }))
 $trayPanel.Controls.Add((New-Button 'Hide to tray' { Hide-MainWindow }))
 $trayPanel.Controls.Add((New-Button 'Exit program' { $script:ExitRequested = $true; $script:Form.Close() }))
 $script:TrayCheck.Add_CheckedChanged({
@@ -1488,7 +1686,7 @@ $script:Form.Add_Shown({
     Refresh-Filters '' '' $false
     $timer.Start()
     $script:MailboxTimer.Start()
-    if ($script:Migrated) { $script:Message.Text = 'Migrated v1 configuration. Original saved as programs.json.v1.bak.' }
+    if ($script:Migrated) { $script:Message.Text = "Migrated v$($script:MigratedFrom) configuration. Original saved as programs.json.v$($script:MigratedFrom).bak." }
     elseif ($script:UiReadWarning) { $script:Message.Text = $script:UiReadWarning }
     if ($script:CommandSpec.action -eq 'run') {
         try { Invoke-AutomationCommand $script:CommandSpec $script:InitialSelection }

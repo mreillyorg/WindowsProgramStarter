@@ -7,7 +7,7 @@ function ConvertTo-MatchPath([string]$value) {
         return ([IO.Path]::GetFullPath($expanded)).TrimEnd('\')
     } catch { return '' }
 }
-function Get-ProcessSnapshot([string[]]$names, [switch]$AllPaths, [string[]]$pathNames, [switch]$IncludeUptime, [switch]$IncludeMemory) {
+function Get-ProcessSnapshot([string[]]$names, [switch]$AllPaths, [string[]]$pathNames, [switch]$IncludeUptime, [switch]$IncludeMemory, [switch]$IncludeWindow) {
     foreach ($p in @(Get-SessionProcesses)) {
         try {
             $name = $p.ProcessName
@@ -20,7 +20,9 @@ function Get-ProcessSnapshot([string[]]$names, [switch]$AllPaths, [string[]]$pat
             $startedAt = $null; $workingSet = $null
             if ($IncludeUptime) { try { $startedAt = $p.StartTime } catch {} }
             if ($IncludeMemory) { try { $workingSet = [long]$p.WorkingSet64 } catch {} }
-            [pscustomobject]@{ name = $name; path = [string]$path; start = $startedAt; memory = $workingSet }
+            $hasWindow = $false
+            if ($IncludeWindow) { try { $hasWindow = $p.MainWindowHandle -ne [IntPtr]::Zero } catch {} }
+            [pscustomobject]@{ name = $name; path = [string]$path; start = $startedAt; memory = $workingSet; hasWindow = $hasWindow }
         } catch {}
     }
 }
@@ -66,7 +68,7 @@ function Get-ProgramStatus($program, $snapshot) {
     return 'Not running'
 }
 function Convert-Config($raw) {
-    if ($null -eq $raw -or $raw.version -notin @(1,2) -or -not $raw.PSObject.Properties['programs']) {
+    if ($null -eq $raw -or $raw.version -notin @(1,2,3) -or -not $raw.PSObject.Properties['programs']) {
         throw 'Unsupported or invalid configuration version.'
     }
     $programs = @()
@@ -83,11 +85,13 @@ function Convert-Config($raw) {
             process = (Normalize-ProcessName ([string]$p.process))
             starter = [string]$p.starter; arguments = [string]$p.arguments
             workingDirectory = [string]$p.workingDirectory
-            processPath = if ($raw.version -eq 2) { [string]$p.processPath } else { '' }
+            launchPolicy = if ($raw.version -eq 3) { Convert-LaunchPolicy $p.launchPolicy } else { New-LaunchPolicy }
+            processPath = if ($raw.version -ge 2) { [string]$p.processPath } else { '' }
         }
     }
+    Assert-LaunchDependencies $programs
     $tray = $false
-    if ($raw.version -eq 2) {
+    if ($raw.version -ge 2) {
         foreach ($property in @('groups','profiles','settings')) {
             if (-not $raw.PSObject.Properties[$property]) { throw "Missing configuration property: $property" }
         }
@@ -125,11 +129,11 @@ function Convert-Config($raw) {
         if ($null -eq $raw.settings -or $raw.settings.trayMode -isnot [bool]) { throw 'Invalid tray setting.' }
         $tray = $raw.settings.trayMode
     }
-    return [pscustomobject]@{ version = 2; programs = $programs; groups = $groups; profiles = $profiles; settings = [pscustomobject]@{ trayMode = $tray } }
+    return [pscustomobject]@{ version = 3; programs = $programs; groups = $groups; profiles = $profiles; settings = [pscustomobject]@{ trayMode = $tray } }
 }
 function New-Config($programs,$groups,$profiles,[bool]$tray) {
     return [pscustomobject]@{
-        version = 2
+        version = 3
         programs = @($programs | Where-Object { $null -ne $_ })
         groups = @($groups | Where-Object { $null -ne $_ })
         profiles = @($profiles | Where-Object { $null -ne $_ })
@@ -159,12 +163,13 @@ function Load-Config {
     }
     $raw = Get-Content -LiteralPath $script:ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
     $config = Convert-Config $raw
-    if ($raw.version -eq 1) {
-        # Never overwrite the original v1 migration backup.
-        $backup = $script:ConfigPath + '.v1.bak'
+    if ($raw.version -lt 3) {
+        # Never overwrite an original migration backup.
+        $backup = $script:ConfigPath + ('.v' + $raw.version + '.bak')
         if (-not [IO.File]::Exists($backup)) { [IO.File]::Copy($script:ConfigPath, $backup, $false) }
         Save-Config $config
         $script:Migrated = $true
+        $script:MigratedFrom = $raw.version
     }
     return $config
 }

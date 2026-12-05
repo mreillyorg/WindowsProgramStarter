@@ -1,4 +1,4 @@
-# Program Starter 2.2
+# Program Starter 2.3
 
 **Requirements:** Windows 11 / Windows PowerShell 5.1 (included with Windows).
 
@@ -7,21 +7,68 @@
 1. Close the original Program Starter window completely.
 2. Extract the ZIP into a folder (e.g. `C:\Tools\ProgramStarter-v2`).
 
-   Alternatively, replace the old launcher and script with **all files** in the ZIP. The `ProgramStarter.Core.ps1`, `ProgramStarter.UI.ps1` and `ProgramStarter.Automation.ps1` files are required.
+   Alternatively, replace the old launcher and script with **all files** in the ZIP. The `ProgramStarter.Core.ps1`, `ProgramStarter.UI.ps1`, `ProgramStarter.Automation.ps1` and new `ProgramStarter.Launch.ps1` files are required.
 3. Double-click `ProgramStarter.cmd`.
 4. Your original applications, filenames, launch commands, arguments, and working directories are retained. Migration happens on first startup. They initially appear under **All programs** and **Ungrouped**; no group or profile memberships are assumed.
 
-## Upgrade from 2.0, 2.0.1 or 2.1
+## Upgrade from 2.0, 2.0.1, 2.1 or 2.2
 
-Close Program Starter completely (including the tray icon) and replace the files. Your existing v2 configuration remains compatible. No new application configuration migration is required.
+Close Program Starter completely (including the tray icon) and replace all files. The v2 configuration migrates automatically to schema 3, preserving the original as `programs.json.v2.bak`. Programs, groups, profiles, IDs, paths, tray settings, profile order and delays are retained. New launch policies default to the previous behaviour; view preferences and existing shortcuts remain compatible if you retain the installation directory.
 
 ### UAC and slow-starting applications
 
-The launch queue is paused while a launch request is in progress. Pending status is reserved before invoking Windows, and the 60-second startup grace period begins when the request returns. Filename-only monitoring no longer reads executable paths. Monitoring does not restart closed apps.
+The launch queue is paused while a launch request is in progress. Pending status is reserved before invoking Windows, and the configurable startup grace period (60 seconds by default) begins when the request returns. Filename-only monitoring no longer reads executable paths. Monitoring does not restart closed apps.
 
-The local `launch.log` in the configuration folder records `REQUEST`, `RETURNED`, and `FAILED` events without starter paths or arguments. If multiple elevation prompts occur with only one request, examine whether the application or its starter is invoking elevation itself. Do not disable UAC.
+The local `launch.log` in the configuration folder records launch requests, returns, failures, readiness checks, dependency waits and skips without starter paths or arguments. If multiple elevation prompts occur with only one request, examine whether the application or its starter is invoking elevation itself. Do not disable UAC.
 
-## What's new in 2.2: automation and integration
+## What's new in 2.3: intelligent launch management
+
+Highlight an application and select **Launch policy...** (also available by right-clicking an application).
+
+### Per-application policy
+
+| Setting | Default | Behaviour |
+| --- | --- | --- |
+| Startup grace | 60 seconds | Suppress repeat requests for the same detection target while the application has not yet been detected. Starts after Windows returns from the launch request, not while a UAC prompt is open. |
+| Dependency timeout | 60 seconds | Skip this application if its selected prerequisites do not become ready within the wait. |
+| Readiness timeout | 60 seconds | Continue the queue with a reported error if this application fails its optional readiness wait. |
+| Readiness condition | Process running | Used when another application depends on this one, and when waiting for readiness is enabled. |
+| Wait for readiness | Off | Hold the next queue step until this application is ready or its timeout expires. |
+| Prerequisites | None | Each selected prerequisite must be ready before a missing application is started. |
+
+All three timeout/grace values can be set independently from 1 to 3600 seconds. Keep a generous grace period for slow or elevated applications.
+
+### Readiness conditions
+
+All conditions require the configured monitored process to be running, including its exact executable path if configured. Additional requirements are:
+
+| Condition | Target |
+| --- | --- |
+| Process running | No additional condition. |
+| Main window available | A matching process has a nonzero main window handle. Not suitable for tray-only applications. |
+| Windows service running | Exact service name, as shown in Services properties (not the display name). |
+| Local TCP port accepting connections | Port number, 1–65535. A short connection to IPv4 loopback (127.0.0.1); no remote host or protocol/authentication check. |
+| Local file/folder exists | A full local drive path; environment variables supported. Use an accessible local disk, not a mapped network drive. Existence alone does not guarantee fresh data. |
+
+Readiness probes are performed only when required by an active launch queue, not by ongoing monitoring or check-only CLI commands. A matching process or port is not proof that an application is responsive. A service/file/port may be shared with another application.
+
+### Example: gaming profile
+
+1. Add ExitLag and your game as applications, if not already present.
+2. In ExitLag's launch policy, set startup grace to 120 seconds if desired. Leave readiness on **Process running** unless another tested condition is more appropriate.
+3. In the game's launch policy, tick ExitLag under **Prerequisites** and set a dependency timeout of 120 seconds.
+4. In a gaming launch profile, place ExitLag before the game and retain your chosen delays. Optionally enable ExitLag's **Wait for readiness** if you want subsequent independent steps to wait too.
+5. Run the profile. If ExitLag has not become ready, the game's launch is skipped with an error when its timeout expires.
+
+Dependencies are per application and shared across groups and profiles. Each profile still has independent order and delays. The selected queue never automatically inserts an unselected prerequisite or changes your profile order. If a prerequisite is not part of the queue, it must be started independently. If it appears later in the queue, the dependent step may time out before the prerequisite is reached. Circular, self and nonexistent dependencies are rejected. Removing an application also removes its prerequisite references.
+
+Only missing applications are launched; already running applications are left alone. If **Wait for readiness** is selected, a running or starting application can also hold the queue until ready. Dependencies are checked before the launch delay and again when the delay expires. A failed dependency or readiness timeout does not retry, terminate or restart any process. Cancel the queue to stop pending steps (a Windows launch request already in progress cannot be undone).
+
+### Launch diagnostics
+
+Select **Launch history...** near the tray controls to see the last 250 events across the current and previous rotated log files. Refresh to retrieve the latest entries. Queue history records skipped apps, prerequisite names, readiness modes, timeout events and queue completion/cancellation. It does not log starter paths, command arguments or readiness targets.
+
+## Introduced in 2.2: automation and integration
 
 Open **Automation...** in the main window to create profile shortcuts, manage Windows login startup, and export or import your application configuration.
 
@@ -93,14 +140,14 @@ It opens Program Starter in the tray; **it does not launch any profile automatic
 
 ### Import and export configuration
 
-- **Export configuration...** saves portable JSON containing application names, process paths, starter files, arguments, groups, profiles, order, delays and the tray setting. It does not include view settings, launch logs or Windows login shortcuts.
-- **Import configuration...** validates a v1 or v2 configuration, previews application/group/profile counts, and asks for confirmation before replacing the current list. Import is a replacement, not a merge.
+- **Export configuration...** saves portable JSON containing application names, process paths, starter files, arguments, groups, profiles, order, delays, launch policies and the tray setting. It does not include view settings, launch logs or Windows login shortcuts.
+- **Import configuration...** validates a v1, v2 or v3 configuration, previews application/group/profile counts, and asks for confirmation before replacing the current list. Import is a replacement, not a merge.
 - A separate timestamped backup is created before import, in the normal configuration directory. The usual previous-revision backup is retained too.
 - Import never starts applications. Review executable paths and launch arguments after importing from another computer. Only import configurations you trust; exports may contain private paths or arguments.
 
-The application configuration schema is unchanged. Existing v2.1 settings remain compatible.
+In v2.3, export uses schema 3. Imports from older versions receive the backward-compatible default launch policy.
 
-## What's new in 2.1
+## Introduced in 2.1
 
 This release focuses on interface and usability. The v2.0.1 launch queue, UAC re-entry guard, 60-second startup grace period, and launch logging are retained.
 
@@ -154,15 +201,20 @@ The configuration remains in the same location as v1:
 %LOCALAPPDATA%\ProgramStarter\programs.json
 ```
 
-Before migration, a copy of the original v1 configuration is saved as:
+Before migration, a copy of the original configuration is saved as the appropriate versioned backup:
 
 ```text
 %LOCALAPPDATA%\ProgramStarter\programs.json.v1.bak
+%LOCALAPPDATA%\ProgramStarter\programs.json.v2.bak
 ```
 
 This original backup is not overwritten by later changes. The normal `programs.json.bak` stores the previous configuration revision.
 
-The v2 configuration contains the programs, groups, ordered profiles, and tray setting. Changes are validated and written atomically. If the configuration cannot be loaded or is a newer unsupported version, the utility does not overwrite it.
+Schema 3 contains the programs, groups, ordered profiles, tray setting, and per-application launch policies. Changes are validated and written atomically. If the configuration cannot be loaded or is a newer unsupported version, the utility does not overwrite it.
+
+### Returning to v2.2
+
+Fully exit v2.3, copy the current `programs.json` somewhere safe, then copy `programs.json.v2.bak` over `programs.json` before opening v2.2. The backup is the pre-upgrade snapshot; subsequent changes will not be retained. If you upgraded directly from v1, there may be no v2 backup.
 
 ### Returning to v1
 
@@ -225,7 +277,7 @@ Profiles are independent, reusable ordered launch sequences. An app can belong t
 | 2 | Outlook | 10 seconds |
 | 3 | Visual Studio | 5 seconds |
 
-The delay is **before** launching the corresponding missing app, measured from processing the previous step (a launch request, not readiness). The first app may also have a delay.
+The delay is **before** launching the corresponding missing app. In v2.3 it begins after the previous step is processed (including any enabled readiness wait) and after this app’s prerequisites are ready. The first app may also have a delay.
 
 Already running/starting apps are skipped without waiting on their delays. All apps are rechecked immediately before launch, including after a delay. An inaccessible/unverified path is skipped and reported rather than risking an unwanted duplicate.
 
@@ -284,7 +336,7 @@ The tray icon is present whenever Program Starter is running.
 
 Detection is based on presence of a process, not readiness or responsiveness. A successful launch request does not guarantee the target is running.
 
-The existing 60-second launch cooldown prevents quick repeat launch requests against the same detection target. UAC prompts may appear for applications that require elevation.
+The configurable launch grace period (default 60 seconds) prevents quick repeat launch requests against the same detection target. UAC prompts may appear for applications that require elevation.
 
 Windows may suppress tray notifications; launch errors remain available on reopening the window.
 
@@ -292,6 +344,8 @@ Windows may suppress tray notifications; launch errors remain available on reope
 
 Run `Test-ProgramStarter.cmd` to perform PowerShell syntax checks and configuration/detection regression tests on Windows.
 
-Tests cover migration, memberships, the UAC re-entry guard, view preferences, filtering, sorting, opt-in process metrics, CLI selection, portable configuration and simulated single-instance command dispatch. They use a fresh temporary directory, simulated processes and no real application launches. They do not read or write your real configuration.
+Tests cover migration, memberships, the UAC re-entry guard, view preferences, filtering, sorting, opt-in process metrics, CLI selection, portable configuration and simulated single-instance command dispatch, v2-to-v3 policy migration, dependency validation, opt-in window checks, bounded queue waits and no repeated launch on readiness timeout. They use a fresh temporary directory, simulated processes and no real application launches. They do not read or write your real configuration.
 
 For GUI testing, create temporary groups/profiles, add the same app to both, set different delays for each, run a profile with a missing test app, cancel a countdown, and check that the tray restoration works.
+
+For v2.3 GUI testing, configure a harmless test app as a prerequisite, try an unavailable readiness condition, run a profile and verify the dependent app is skipped on timeout. Then satisfy the condition and run again. Check the history, cancellation and UAC behaviour.
