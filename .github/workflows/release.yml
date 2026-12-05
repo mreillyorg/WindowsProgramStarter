@@ -39,5 +39,5 @@ jobs:
 
           gh release create "$TAG" \
             --verify-tag \
-            --title "Program Starter $TAG" \
+            --title "$TAG" \
             --notes-file RELEASE-NOTES.md
